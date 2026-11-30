@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const PendingStandbyCreatePrefix = "pending-create:standby:"
+
 type PrewarmTarget struct {
 	Image     string      `json:"image"`
 	Count     int         `json:"count"`
@@ -77,6 +79,18 @@ func (b *PolicyBackend) takeReady(k prewarmKey) (string, string) {
 	return id, b.allocations[id].Labels[SandboxIDLabelKey]
 }
 
+func (b *PolicyBackend) standbyCount(k prewarmKey) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(b.ready[k])
+	for id, spec := range b.allocations {
+		if strings.HasPrefix(id, PendingStandbyCreatePrefix) && keyOf(spec) == k {
+			n++
+		}
+	}
+	return n
+}
+
 func (b *PolicyBackend) readyIDs(k prewarmKey) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -134,6 +148,41 @@ func (b *PolicyBackend) trimPrewarm(ctx context.Context, targets map[prewarmKey]
 	}
 }
 
+func (b *PolicyBackend) createStandby(ctx context.Context, spec ContainerSpec) (string, error) {
+	create, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-time.After(BackendCallTimeout):
+			cancel()
+		case <-create.Done():
+		}
+	})
+	defer stop()
+	spec.Standby = true
+	return b.createFresh(create, spec)
+}
+
+func (s *Sandboxes) drainPrewarm(ctx context.Context, b *PolicyBackend) {
+	cleanup, cancel := backendCtx(context.WithoutCancel(ctx))
+	defer cancel()
+	b.trimPrewarm(cleanup, nil, s.queueStandbyRemoval)
+	for {
+		ids := s.pendingRemovals(true)
+		if len(ids) == 0 {
+			return
+		}
+		if cleanup.Err() != nil {
+			slog.Warn("prewarm cleanup deferred to recovery", "owner", s.owner, "remaining", len(ids))
+			return
+		}
+		for _, id := range ids {
+			s.retryRemoval(cleanup, id)
+		}
+		s.sleep(cleanup, 100*time.Millisecond)
+	}
+}
+
 func (b *PolicyBackend) maintainPrewarm(ctx context.Context, owner string, retry func(string)) {
 	type failure struct {
 		delay time.Duration
@@ -142,11 +191,6 @@ func (b *PolicyBackend) maintainPrewarm(ctx context.Context, owner string, retry
 	failures := map[prewarmKey]failure{}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	defer func() {
-		cleanup, cancel := backendCtx(context.WithoutCancel(ctx))
-		defer cancel()
-		b.trimPrewarm(cleanup, nil, retry)
-	}()
 	for {
 		targets := b.desiredPrewarm()
 		b.trimPrewarm(ctx, targets, retry)
@@ -163,15 +207,13 @@ func (b *PolicyBackend) maintainPrewarm(ctx context.Context, owner string, retry
 			if time.Now().Before(failures[key].next) {
 				continue
 			}
-			for range count - len(b.readyIDs(key)) {
+			for range count - b.standbyCount(key) {
 				if ctx.Err() != nil {
 					return
 				}
 				sandboxID := newID("sbx_")
 				spec := ContainerSpec{Image: key.image, MemoryMB: key.memoryMB, PidsLimit: key.pidsLimit, NanoCPUs: key.nanoCPUs, Network: key.network, Runtime: key.runtime, Name: "execlet-" + sandboxID, Labels: map[string]string{OwnerLabelKey: owner, SandboxIDLabelKey: sandboxID}}
-				create, cancel := context.WithTimeout(ctx, 2*time.Minute)
-				id, err := b.createFresh(create, spec)
-				cancel()
+				id, err := b.createStandby(ctx, spec)
 				if err != nil {
 					if ctx.Err() == nil {
 						delay := min(time.Minute, max(2*time.Second, 2*failures[key].delay))

@@ -399,7 +399,7 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 		sb.idempotency[ex.key] = ex
 	}
 	var persistErr error
-	if ex.persist != nil {
+	if ex.persist != nil && ex.pid > 0 {
 		persistErr = ex.persist(ex.snapshotLocked(), nil)
 	}
 	sb.touchLocked(s.now())

@@ -128,7 +128,11 @@ func (b *Backend) Create(ctx context.Context, spec daemon.ContainerSpec) (string
 			if len(spec.Mounts) > 0 {
 				return daemon.PendingVolumeCreatePrefix + sandboxID, createErr
 			}
-			return pendingCreatePrefix + sandboxID + ":" + owner, createErr
+			prefix := pendingCreatePrefix
+			if spec.Standby {
+				prefix = daemon.PendingStandbyCreatePrefix
+			}
+			return prefix + sandboxID + ":" + owner, createErr
 		}
 		return "", createErr
 	}
@@ -226,11 +230,18 @@ func (b *Backend) reclaimStoppedContainer(ctx context.Context, spec daemon.Conta
 
 func (b *Backend) Remove(ctx context.Context, containerID string) error {
 	if pending, ok := strings.CutPrefix(containerID, pendingCreatePrefix); ok {
+		standbyID, standby := strings.CutPrefix(containerID, daemon.PendingStandbyCreatePrefix)
+		if standby {
+			pending = standbyID
+		}
 		sandboxID, owner, valid := strings.Cut(pending, ":")
 		if !valid || sandboxID == "" || owner == "" {
 			return errors.New("invalid pending create identity")
 		}
 		c, err := b.inspectSandbox(ctx, sandboxID, owner)
+		if standby && dockerapi.IsNotFound(err) {
+			return fmt.Errorf("standby create still unconfirmed: %w", err)
+		}
 		if err != nil {
 			return notFound(err, "find unconfirmed container %s", sandboxID)
 		}

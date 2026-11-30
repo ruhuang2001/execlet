@@ -30,10 +30,11 @@ def _load(name, path):
 class DockerFault:
     """Unix-socket proxy; can fail one container removal without touching others."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, upstream=None):
         self.path = str(path)
         self.lock = threading.Lock()
         self.fail_remove = False
+        self.reject_create = False
         self.drop_create = False
         self.delay_create = False
         self.disconnect_create_first = False
@@ -41,6 +42,7 @@ class DockerFault:
         self.release_create = threading.Event()
         self.create_finished = threading.Event()
         self.lost_create_id = None
+        self.delayed_create_id = None
         self.fail_exec = False
         self.fail_identity = False
         self.failed_identities = []
@@ -50,7 +52,7 @@ class DockerFault:
         self.start_targets = {}
         self.start_faults = []
         self.release_start = threading.Event()
-        upstream_path = os.environ.get('DOCKER_HOST') or subprocess.run(
+        upstream_path = upstream or os.environ.get('DOCKER_HOST') or subprocess.run(
             ['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'],
             capture_output=True, text=True, check=True).stdout.strip()
         if not upstream_path.startswith('unix://'):
@@ -84,8 +86,14 @@ class DockerFault:
                     data = head + b'\r\n\r\n' + body
                 with outer.lock:
                     outer.requests.append(line)
-                    drop_create = outer.drop_create and line.startswith('POST ') and path.endswith('/containers/create')
-                    delay_create = drop_create and outer.delay_create
+                    create = line.startswith('POST ') and path.endswith('/containers/create')
+                    drop_create = create and outer.drop_create
+                    delay_create = create and outer.delay_create
+                    reject_create = create and outer.reject_create
+                    if delay_create:
+                        outer.drop_create = outer.delay_create = False
+                    if reject_create:
+                        outer.reject_create = False
                     disconnect_first = delay_create and outer.disconnect_create_first
                     capture_start = False
                     if outer.start_fault and line.startswith('POST ') and path.endswith('/exec'):
@@ -111,7 +119,7 @@ class DockerFault:
                     if not outer.release_create.wait(45):
                         outer.create_finished.set()
                         return
-                if fail:
+                if fail or reject_create:
                     body = b'{"message":"injected Docker operation failure"}'
                     self.request.sendall(
                         b'HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: '
@@ -130,19 +138,22 @@ class DockerFault:
                         head = b'\r\n'.join(x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:'))
                         head += b'\r\nConnection: close'
                     upstream.sendall(head + b'\r\n\r\n' + body)
-                    if capture_start or drop_create:
+                    if capture_start or drop_create or delay_create:
                         response = http.client.HTTPResponse(upstream)
                         response.begin()
                         payload = response.read()
-                        if drop_create and response.status == 201:
-                            with outer.lock:
-                                outer.lost_create_id = json.loads(payload)['Id']
-                                outer.drop_create = False
+                        if delay_create or drop_create:
+                            if response.status == 201:
+                                with outer.lock:
+                                    cid = json.loads(payload)['Id']
+                                    if delay_create:
+                                        outer.delayed_create_id = cid
+                                    if drop_create:
+                                        outer.lost_create_id = cid
+                                        outer.drop_create = False
                             outer.create_finished.set()
-                            return
-                        if delay_create:
-                            outer.create_finished.set()
-                            return
+                            if drop_create and (response.status == 201 or delay_create):
+                                return
                         if capture_start and response.status == 201:
                             with outer.lock:
                                 outer.start_targets[json.loads(payload)['Id']] = outer.start_fault

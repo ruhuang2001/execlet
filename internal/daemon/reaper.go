@@ -128,7 +128,7 @@ func (s *Sandboxes) retryRemovals(ctx context.Context) {
 }
 
 func (s *Sandboxes) runRemovalPass(ctx context.Context) {
-	for _, id := range s.pendingRemovals() {
+	for _, id := range s.pendingRemovals(false) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -140,12 +140,15 @@ func (s *Sandboxes) runRemovalPass(ctx context.Context) {
 			}
 			id = resolved
 		}
-		err := s.removeBounded(ctx, id)
-		if err == nil || errors.Is(err, ErrNotFound) {
-			s.confirmRemoval("", id)
-		} else {
-			s.metrics.cleanupFailed()
-		}
+		s.retryRemoval(ctx, id)
+	}
+}
+
+func (s *Sandboxes) retryRemoval(ctx context.Context, id string) {
+	if err := s.removeBounded(ctx, id); err == nil || errors.Is(err, ErrNotFound) {
+		s.confirmRemoval("", id)
+	} else {
+		s.metrics.cleanupFailed()
 	}
 }
 
@@ -168,12 +171,14 @@ func (s *Sandboxes) resolvePendingRemoval(ctx context.Context, sandboxID, pendin
 	return sb.container, nil
 }
 
-func (s *Sandboxes) pendingRemovals() []string {
+func (s *Sandboxes) pendingRemovals(standbyOnly bool) []string {
 	s.retryMu.Lock()
 	defer s.retryMu.Unlock()
 	ids := make([]string, 0, len(s.retryIDs))
-	for id := range s.retryIDs {
-		ids = append(ids, id)
+	for id, sandboxID := range s.retryIDs {
+		if !standbyOnly || sandboxID == "" {
+			ids = append(ids, id)
+		}
 	}
 	return ids
 }
@@ -318,7 +323,11 @@ func (s *Sandboxes) Run(ctx context.Context) {
 	}
 	if b, ok := s.backend.(*PolicyBackend); ok && len(b.targets) > 0 {
 		done := make(chan struct{})
-		go func() { defer close(done); b.maintainPrewarm(ctx, s.owner, s.queueStandbyRemoval) }()
+		go func() {
+			defer close(done)
+			b.maintainPrewarm(ctx, s.owner, s.queueStandbyRemoval)
+			s.drainPrewarm(ctx, b)
+		}()
 		defer func() { <-done }()
 	}
 	tick := time.NewTicker(s.cleanupInterval)

@@ -55,6 +55,7 @@ func (l Liveness) String() string {
 }
 
 type ContainerSpec struct {
+	Standby   bool
 	Mounts    []BindMount
 	Runtime   string
 	Image     string

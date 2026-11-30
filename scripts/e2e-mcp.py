@@ -252,6 +252,7 @@ def run(tmp, evidence, record):
         assert tool("sync_workspace")["uploaded"] == 1
         passed = tool("run_command", command=cmd)
         assert passed["exit_code"] == 0 and "1 passed" in passed["stdout"], passed
+        mixed_size_sync(work, tool, record)
         archive_limit_cases(work, sb, call, tool, record)
         transition = work / "transition"
         transition.write_text("old file")
@@ -708,6 +709,61 @@ def run(tmp, evidence, record):
         assert "invalid_request" in msg and "network none" in msg, msg
         assert not get(domain + "/v1/sandboxes")["sandboxes"]
         record["offline_policy_denial"] = msg
+
+
+def mixed_size_sync(work, tool, record):
+    directory = work / "mixed-size"
+    directory.mkdir()
+    files = {
+        "a-large": bytes(range(256)) * 1024,
+        "b-small": b"small\n",
+        "c-large": b"c" * 524289,
+        "d-empty": b"",
+    }
+    for name, data in files.items():
+        (directory / name).write_bytes(data)
+    executable = directory / "b-small"
+    executable.chmod(0o644)
+    initial = tool("sync_workspace")
+    assert initial["uploaded"] == len(files), initial
+    assert initial["total_bytes"] == sum(map(len, files.values())), initial
+
+    def verify_guest(mode):
+        result = tool(
+            "run_command",
+            command=["sh", "-ec", "cd mixed-size && sha256sum * && stat -c %a b-small"],
+        )
+        assert result["exit_code"] == 0, result
+        lines = result["stdout"].splitlines()
+        assert lines.pop() == mode, result
+        actual = {name: digest for digest, name in (line.split() for line in lines)}
+        assert actual == {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+        return actual
+
+    before = verify_guest("644")
+    edited = directory / "a-large"
+    stat = edited.stat()
+    files[edited.name] = files[edited.name][:-1] + b"!"
+    edited.write_bytes(files[edited.name])
+    os.utime(edited, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert edited.stat().st_mtime_ns == stat.st_mtime_ns
+    executable.chmod(0o755)
+    changed = tool("sync_workspace")
+    assert changed["uploaded"] == 2, changed
+    assert changed["total_bytes"] == len(files[edited.name]) + len(files[executable.name]), changed
+    after = verify_guest("755")
+    unchanged = tool("sync_workspace")
+    assert unchanged["uploaded"] == unchanged["total_bytes"] == 0, unchanged
+    record["mixed_size_sync"] = {
+        "initial_guest_sha256": before,
+        "edited_guest_sha256": after,
+        "edited_mtime_ns": stat.st_mtime_ns,
+        "executable_only_change": executable.name,
+        "edited_sync": changed,
+        "unchanged_sync": unchanged,
+    }
+    shutil.rmtree(directory)
+    assert tool("sync_workspace")["deleted"] == len(files)
 
 
 def archive_limit_cases(work, sid, call, tool, record):

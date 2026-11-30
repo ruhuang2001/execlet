@@ -109,6 +109,7 @@ feature-e2e: build typescript
 	$(PYTHON) scripts/egress-e2e/run.py --out $(ARTIFACTS)/egress
 	$(PYTHON) scripts/e2e-templates.py --out $(ARTIFACTS)/templates
 	$(PYTHON) scripts/e2e-prewarm.py --samples 2 --out $(ARTIFACTS)/prewarm-e2e
+	$(PYTHON) scripts/e2e-prewarm-shutdown.py --out $(ARTIFACTS)/prewarm-shutdown
 
 runtime-image:
 	docker build --target minimal -t execlet-guest:minimal -f examples/guest/Dockerfile.agent-minimal examples/guest

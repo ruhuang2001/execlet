@@ -107,7 +107,7 @@ The soak also checks recovery with two probes:
   then explicitly cancels it.
 - Halfway through the load test, workers drain. The harness kills the daemon
   with one known command running and restarts it with the same journal and
-  owner. The interrupted result must be `unknown`, with no exit code and
+  owner, without `-recover-running`. The interrupted result must be `unknown`, with no exit code and
   truncated output. Its sandbox must be `killed` and its container gone.
 
 The report separates restart-to-ready time from steady-state throughput. It

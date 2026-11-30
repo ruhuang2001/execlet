@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -234,6 +235,7 @@ func (s *sandboxTools) scan(ctx context.Context, previous map[string]string, res
 			_ = d.file.Close()
 		}
 	}()
+	var contents bytes.Buffer
 	err = fs.WalkDir(s.workspace.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -258,7 +260,7 @@ func (s *sandboxTools) scan(ctx context.Context, previous map[string]string, res
 			d.skipped++
 			return nil
 		}
-		return s.addWorkspaceFile(d, name, previous[name], reset)
+		return s.addWorkspaceFile(d, name, previous[name], reset, &contents)
 	})
 	if err != nil {
 		return nil, err
@@ -269,7 +271,7 @@ func (s *sandboxTools) scan(ctx context.Context, previous map[string]string, res
 	return d, nil
 }
 
-func (s *sandboxTools) addWorkspaceFile(d *workspaceDelta, name, previous string, reset bool) error {
+func (s *sandboxTools) addWorkspaceFile(d *workspaceDelta, name, previous string, reset bool, contents *bytes.Buffer) error {
 	if len(name) > filearchive.MaxNameBytes {
 		return toolError("payload_too_large", "workspace file path exceeds 4096 bytes")
 	}
@@ -285,28 +287,33 @@ func (s *sandboxTools) addWorkspaceFile(d *workspaceDelta, name, previous string
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("workspace file changed type during sync: %s", name)
 	}
-	digest := sha256.New()
-	data, err := io.ReadAll(io.LimitReader(io.TeeReader(f, digest), filearchive.MaxExtractedBytes+1))
+	if info.Size() > filearchive.MaxExtractedBytes {
+		return toolError("payload_too_large", "workspace file exceeds 16 MiB extracted limit")
+	}
+	contents.Reset()
+	contents.Grow(int(info.Size()) + bytes.MinRead)
+	n, err := contents.ReadFrom(io.LimitReader(f, filearchive.MaxExtractedBytes+1))
 	if err != nil {
 		return err
 	}
-	hash := hex.EncodeToString(digest.Sum(nil))
-	if info.Mode()&0111 != 0 {
-		hash += ":x"
+	if n > filearchive.MaxExtractedBytes {
+		return toolError("payload_too_large", "workspace file exceeds 16 MiB extracted limit")
 	}
-	d.hashes[name] = hash
-	if !reset && previous == hash {
+	digest := sha256.Sum256(contents.Bytes())
+	var encoded [sha256.Size*2 + len(":x")]byte
+	hash := hex.AppendEncode(encoded[:0], digest[:])
+	mode := int64(0644)
+	if info.Mode()&0111 != 0 {
+		hash = append(hash, ":x"...)
+		mode = 0755
+	}
+	if !reset && previous == string(hash) {
+		d.hashes[name] = previous
 		d.skipped++
 		return nil
 	}
-	if len(data) > filearchive.MaxExtractedBytes {
-		return toolError("payload_too_large", "workspace file exceeds 16 MiB extracted limit")
-	}
-	mode := int64(0644)
-	if info.Mode()&0111 != 0 {
-		mode = 0755
-	}
-	return d.stage(name, data, mode, info.ModTime())
+	d.hashes[name] = string(hash)
+	return d.stage(name, contents.Bytes(), mode, info.ModTime())
 }
 
 func (d *workspaceDelta) stage(name string, data []byte, mode int64, modTime time.Time) error {

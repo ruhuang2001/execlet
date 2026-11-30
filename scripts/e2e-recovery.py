@@ -170,7 +170,7 @@ def outage(daemon, image, evidence, state):
     request(daemon, "DELETE", base)
 
 
-def interrupted(daemon, image, case):
+def interrupted(daemon, image, case, state):
     base, container = sandbox(daemon, image)
     code = "import time; print('started'); time.sleep(90)"
     deadline = {"timeout_seconds": 120}
@@ -188,8 +188,12 @@ time.sleep(90)
 """
         deadline = {"timeout_seconds": 3} if case == "timeout" else {"timeout_ms": 3000}
     path = start(daemon, base, {"command": ["python3", "-u", "-c", code], **deadline})
-    snapshot(daemon, path, lambda value: value["stdout"] == "started\n")
+    before = snapshot(daemon, path, lambda value: value["stdout"] == "started\n")
     daemon.stop(crash=True)
+    if case == "managed-timeout":
+        record = state / (before["sandbox_id"] + "-" + before["id"] + ".json")
+        saved_pid = json.loads(record.read_bytes())["execution"]["pid"]
+        assert saved_pid == before["pid"] > 0
     if case == "missing-container":
         daemon.docker("rm", "-f", container)
     elif case == "missing-guest":
@@ -199,6 +203,9 @@ time.sleep(90)
                       'pid=$(cat /tmp/deadline-pid); while test -d "/proc/$pid"; do sleep .05; done',
                       timeout=12)
     daemon.start()
+    if case == "managed-timeout":
+        attached = request(daemon, "GET", base + "/commands/" + str(saved_pid))["execution"]
+        assert (attached["id"], attached["pid"]) == (before["id"], saved_pid)
     if case == "cancel":
         request(daemon, "POST", path + "/cancel")
     done = snapshot(daemon, path, lambda value: value["state"] == "completed")
@@ -339,7 +346,7 @@ def main():
             evidence["journal_tail"] = journal_tail(daemon, image, root / "state")
             evidence["cancel_during_outage"] = cancel_during_outage(daemon, image)
             for case in ("timeout", "managed-timeout", "cancel", "missing-container", "missing-guest"):
-                evidence[case] = interrupted(daemon, image, case)
+                evidence[case] = interrupted(daemon, image, case, root / "state")
             daemon.require_empty()
         evidence["remaining_owned_containers"] = daemon.owned()
     print(args.out)

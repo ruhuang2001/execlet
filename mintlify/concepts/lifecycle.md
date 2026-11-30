@@ -63,12 +63,13 @@ The table describes the sandbox's writable container layer, not external storage
 | Event | Writable layer | Live commands | Execution history |
 | --- | --- | --- | --- |
 | Pause → resume | Kept | Suspended, then resumed | Kept |
-| Daemon restart with recovery | Kept only for eligible idle containers that survived | Not restored | Retained records reconciled |
+| Daemon crash with recovery | Kept only for eligible containers that survived | Reattached with `-recover-running` when the guest proves each job; otherwise the sandbox is retired | Retained records and acknowledged output reconciled |
 | Confirmed sandbox removal | Removed | Stopped | Kept within retention limits |
 | Host or Docker restart | No survival guarantee | Not restored | Journal records may survive with recovery enabled |
 
-[Restart recovery](/operations/recovery) does not replay interrupted commands.
-Their effects may already have happened even though the result is `unknown`.
+[Restart recovery](/operations/recovery) never starts an interrupted command
+again. When it cannot verify a job, the result is `unknown`, and the command's
+effects may already have happened. A graceful shutdown ends active work.
 
 ## Deleting a sandbox with work in flight
 

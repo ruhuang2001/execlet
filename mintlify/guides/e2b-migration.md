@@ -79,8 +79,11 @@ python3 -m venv .venv
 
 Keep the sandbox ID and Execlet's execution ID (`execution_id` / `executionId`)
 for diagnostics. Guest PIDs can be reused; connecting by PID selects the
-newest retained incarnation. A fresh command handle cannot resume a live
-execution across a daemon restart. Interactive stdin, PTYs, Code Interpreter,
+newest retained incarnation. A fresh command handle can reconnect to a managed
+command after a daemon crash only when the daemon runs with `-state-dir` and
+`-recover-running` and the original guest proves the job identity. The
+original deadline keeps running during the outage. See
+[restart recovery](/operations/recovery). Interactive stdin, PTYs, Code Interpreter,
 pause/resume, and volume management are outside this facade.
 
 ## Timeouts and failures

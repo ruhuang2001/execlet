@@ -51,8 +51,9 @@ curl --no-buffer --fail-with-body -H 'Accept: text/event-stream' \
 
 <Warning>
 A negative, non-integer, or too-new `Last-Event-ID` returns
-`400 invalid_request`. If a restart discarded the live output, a nonzero
-cursor returns `409 invalid_state`; read the execution snapshot instead.
+`400 invalid_request`. With a local journal, retained events keep their IDs
+across a crash. For an interrupted execution from an older journal without
+live events, a nonzero cursor returns `409 invalid_state`.
 </Warning>
 
 The server sends a `ping` comment every 15 seconds so proxies do not reap an

@@ -28,13 +28,18 @@ func main() {
 	owner := flag.String("owner", "", "container ownership label; defaults to the listen address")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	policyPath := flag.String("policy", "", "administrator deployment policy JSON file")
-	stateDir := flag.String("state-dir", "", "private local directory for conservative restart recovery")
+	stateDir := flag.String("state-dir", "", "private local directory for durable output and restart recovery")
+	recoverRunning := flag.Bool("recover-running", false, "reattach eligible guest commands after a daemon crash (requires -state-dir and -guest-agent auto)")
 	guestMode := flag.String("guest-agent", "auto", "guest agent mode (auto or off)")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println(version)
 		return
+	}
+	if *recoverRunning && (*stateDir == "" || *guestMode != "auto") {
+		slog.Error("-recover-running requires -state-dir and -guest-agent auto")
+		os.Exit(1)
 	}
 
 	if !isLoopback(*addr) && os.Getenv("SANDBOX_API_KEY") == "" {
@@ -80,7 +85,7 @@ func main() {
 	if policy != nil {
 		backend.ConfigureEgress(policy.Egress)
 	}
-	if err := backend.SetGuestAgent(*guestMode, policy != nil && policy.MaxVolumes > 0); err != nil {
+	if err := backend.SetGuestAgent(*guestMode, *recoverRunning || (policy != nil && policy.MaxVolumes > 0)); err != nil {
 		slog.Error("invalid guest mode", "error", err)
 		os.Exit(1)
 	}
@@ -105,7 +110,7 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	store := daemon.New(runtime, daemon.WithOwnerLabel(*owner))
+	store := daemon.New(runtime, daemon.WithOwnerLabel(*owner), daemon.WithRunningRecovery(*recoverRunning))
 	if journal != nil {
 		if err := store.Recover(ctx, journal, backend); err != nil {
 			slog.Error("recovery failed; refusing admission", "error", err)

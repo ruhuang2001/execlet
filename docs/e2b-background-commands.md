@@ -272,11 +272,10 @@ until remotely terminal; a second start gets `busy`, not a hidden queue.
 Connect, wait and kill consume no slot. Do not silently increase concurrency
 or broaden the existing adapter's create options. Existing native multi-slot
 tests still check sibling safety. Default in-memory mode loses handles and
-history on restart. The separate opt-in [recovery mode](operations.md) preserves
-completed native records but does not reconnect live background work across
-server restart; interrupted commands become `unknown`. This profile promises
-fresh-client reconnect while the same daemon owns the command, not E2B
-persistence or tenant isolation.
+history on restart. With a local journal, `-recover-running` also supports
+fresh-client reconnect after a daemon crash when the original guest proves
+the job identity. The original deadline applies throughout the outage.
+See [single-host recovery](operations.md#single-host-restart-recovery).
 
 ## 8. Delivery gate
 

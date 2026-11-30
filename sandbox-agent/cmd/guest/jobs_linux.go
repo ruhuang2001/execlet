@@ -25,6 +25,8 @@ type server struct {
 	jobs     map[string]*job
 }
 type job struct {
+	cancelTimer    *time.Timer
+	recoveryToken  string
 	changed        chan struct{}
 	mu             sync.Mutex
 	pid            int
@@ -103,6 +105,18 @@ func (s *server) dispatch(kind byte, r protocol.Request) (protocol.Result, error
 		s.mu.Unlock()
 		return protocol.Result{}, &protocol.Error{Code: "not_found", Message: "unknown guest job"}
 	}
+	if r.Op == "reattach" {
+		s.mu.Unlock()
+		if kind != 'C' || j.recoveryToken == "" || r.Challenge == "" || j.tail == nil ||
+			!j.tail.canResume(r) {
+			return protocol.Result{}, &protocol.Error{Code: "invalid_state", Message: "guest job cannot resume from these cursors"}
+		}
+		return protocol.Result{PID: j.pid, Proof: protocol.RecoveryProof(j.recoveryToken, r.Challenge)}, nil
+	}
+	if j.recoveryToken != r.RecoveryToken {
+		s.mu.Unlock()
+		return protocol.Result{}, &protocol.Error{Code: "invalid_state", Message: "guest execution identity mismatch"}
+	}
 	if r.Op == "forget" {
 		j.mu.Lock()
 		if j.done {
@@ -130,6 +144,13 @@ func (s *server) dispatch(kind byte, r protocol.Request) (protocol.Result, error
 	result := protocol.Result{PID: j.pid, Done: j.done, ExitCode: j.exit, Reason: j.reason}
 	switch r.Op {
 	case "start", "forget", "status":
+	case "cancel":
+		if r.CancelGraceNS < 0 || j.recoveryToken == "" {
+			return result, &protocol.Error{Code: "invalid_state", Message: "invalid durable cancellation"}
+		}
+		var err error
+		result.Signaled, err = j.gracefulStop(time.Duration(r.CancelGraceNS), "canceled")
+		return result, err
 	case "close", "kill", "term":
 		if !j.done {
 			var err error
@@ -151,6 +172,34 @@ func (s *server) dispatch(kind byte, r protocol.Request) (protocol.Result, error
 	}
 	return result, nil
 }
+
+func (j *job) gracefulStop(grace time.Duration, reason string) (bool, error) {
+	if j.done || j.cancelTimer != nil {
+		return false, nil
+	}
+	j.cancelTimer = time.AfterFunc(grace, func() { j.escalate(reason) })
+	sent, err := j.signal("term")
+	if sent && err == nil && j.reason == "" {
+		j.reason = reason
+	}
+	return sent, err
+}
+
+func (j *job) escalate(reason string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.done {
+		return
+	}
+	sent, err := j.signal("kill")
+	if err != nil {
+		j.cancelTimer.Reset(100 * time.Millisecond)
+		return
+	}
+	if sent && j.reason == "" {
+		j.reason = reason
+	}
+}
 func (s *server) start(r protocol.Request, terminal bool) (*job, error) {
 	if len(r.Command) == 0 {
 		return nil, errors.New("empty guest command")
@@ -165,7 +214,7 @@ func (s *server) start(r protocol.Request, terminal bool) (*job, error) {
 	}
 	cmd.Env = append(cmd.Env, r.Env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: &syscall.Credential{Uid: id.UID, Gid: id.GID, Groups: id.Groups}}
-	j := &job{changed: make(chan struct{}, 1)}
+	j := &job{changed: make(chan struct{}, 1), recoveryToken: r.RecoveryToken}
 	j.stdout.changed, j.stderr.changed = j.changed, j.changed
 
 	var readDone chan struct{}
@@ -194,8 +243,8 @@ func (s *server) start(r protocol.Request, terminal bool) (*job, error) {
 		go func() { defer close(readDone); _, _ = io.Copy(&j.stdout, f) }()
 	} else {
 		cmd.Stdout, cmd.Stderr = &j.stdout, &j.stderr
-		if r.OutputTail {
-			j.tail = &jobTail{changed: j.changed}
+		if r.OutputTail || r.RecoveryToken != "" {
+			j.tail = &jobTail{changed: j.changed, keepPrefix: !r.OutputTail}
 			cmd.Stdout, cmd.Stderr = tailWriter{j.tail, false}, tailWriter{j.tail, true}
 		}
 		cmd.Stdin = strings.NewReader(r.Stdin)
@@ -204,7 +253,11 @@ func (s *server) start(r protocol.Request, terminal bool) (*job, error) {
 		}
 	}
 	j.pid = cmd.Process.Pid
-	go j.wait(cmd, readDone, r.TimeoutMS)
+	timeout := time.Duration(r.TimeoutMS) * time.Millisecond
+	if !r.RecoveryDeadline.IsZero() {
+		timeout = max(time.Nanosecond, time.Until(r.RecoveryDeadline))
+	}
+	go j.wait(cmd, readDone, timeout, time.Duration(r.CancelGraceNS))
 	return j, nil
 }
 
@@ -269,13 +322,17 @@ func (j *job) signal(action string) (bool, error) {
 		time.Sleep(time.Millisecond)
 	}
 }
-func (j *job) wait(cmd *exec.Cmd, readDone chan struct{}, timeoutMS int64) {
+func (j *job) wait(cmd *exec.Cmd, readDone chan struct{}, timeout, grace time.Duration) {
 	var deadline *time.Timer
-	if timeoutMS > 0 {
-		deadline = time.AfterFunc(time.Duration(timeoutMS)*time.Millisecond, func() {
+	if timeout > 0 {
+		deadline = time.AfterFunc(timeout, func() {
 			j.mu.Lock()
 			defer j.mu.Unlock()
 			if !j.done {
+				if grace > 0 {
+					_, _ = j.gracefulStop(grace, "timeout")
+					return
+				}
 				if sent, _ := j.signal("kill"); sent && j.reason == "" {
 					j.reason = "timeout"
 				}
@@ -314,6 +371,9 @@ func (j *job) wait(cmd *exec.Cmd, readDone chan struct{}, timeoutMS int64) {
 		_ = j.terminal.Close()
 	}
 	j.done = true
+	if j.cancelTimer != nil {
+		j.cancelTimer.Stop()
+	}
 	select {
 	case j.changed <- struct{}{}:
 	default:

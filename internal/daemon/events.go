@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -40,6 +42,8 @@ type eventLog struct {
 	stderr                     strings.Builder
 	indexed                    int
 	onFirstOutput              func()
+	journal                    *eventJournal
+	failure                    error
 }
 
 func newEventLog() *eventLog {
@@ -55,7 +59,7 @@ func (l *eventLog) appendOutput(kind EventType, chunk []byte) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.complete || len(chunk) == 0 || (l.truncated && !l.keepTail) {
+	if l.complete || l.failure != nil || len(chunk) == 0 || (l.truncated && !l.keepTail) {
 		return
 	}
 	for len(chunk) > 0 {
@@ -66,8 +70,9 @@ func (l *eventLog) appendOutput(kind EventType, chunk []byte) {
 			}
 		}
 		if l.keepTail {
-			l.makeRoomForTailLocked(n)
-			l.appendOutputLocked(kind, chunk[:n])
+			if !l.recordOutputLocked(kind, chunk[:n]) {
+				return
+			}
 			chunk = chunk[n:]
 			continue
 		}
@@ -88,13 +93,15 @@ func (l *eventLog) appendOutput(kind EventType, chunk []byte) {
 					n = 0
 				}
 			}
-			if n > 0 {
-				l.appendOutputLocked(kind, chunk[:n])
+			if n > 0 && !l.recordOutputLocked(kind, chunk[:n]) {
+				return
 			}
 			l.truncateLocked()
 			return
 		}
-		l.appendOutputLocked(kind, chunk[:n])
+		if !l.recordOutputLocked(kind, chunk[:n]) {
+			return
+		}
 		chunk = chunk[n:]
 	}
 }
@@ -139,7 +146,7 @@ func (l *eventLog) markPrefixLocked(first int) {
 func (l *eventLog) resumeOutput(kind EventType, offset int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.complete {
+	if l.complete || l.failure != nil {
 		return
 	}
 	if !l.keepTail {
@@ -148,6 +155,13 @@ func (l *eventLog) resumeOutput(kind EventType, offset int64) {
 		}
 		return
 	}
+	if !l.recordLocked(outputChange{Stream: kind, ResumeOffset: &offset}) {
+		return
+	}
+	l.resumeTailLocked(kind, offset)
+}
+
+func (l *eventLog) resumeTailLocked(kind EventType, offset int64) {
 	if l.outputEvents > 0 {
 		for i := range l.events {
 			l.dropOutputLocked(i)
@@ -165,11 +179,22 @@ func (l *eventLog) resumeOutput(kind EventType, offset int64) {
 	l.notifyLocked()
 }
 
+func (l *eventLog) recordOutputLocked(kind EventType, data []byte) bool {
+	if !l.recordLocked(outputChange{Stream: kind, Data: data}) {
+		return false
+	}
+	l.appendOutputLocked(kind, data)
+	return true
+}
+
 func (l *eventLog) appendOutputLocked(kind EventType, data []byte) {
+	if l.keepTail {
+		l.makeRoomForTailLocked(len(data))
+	}
 	if l.outputEvents == 0 && l.onFirstOutput != nil {
 		l.onFirstOutput()
 	}
-	l.appendLocked(Event{Type: kind, Data: append([]byte(nil), data...)})
+	l.appendLocked(Event{Type: kind, Data: bytes.Clone(data)})
 	l.outputEvents++
 	l.retained += len(data)
 }
@@ -200,13 +225,31 @@ func incompleteRuneTail(chunk []byte) int {
 	return 0
 }
 
+func (l *eventLog) markLost() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.truncated {
+		l.truncateLocked()
+	}
+}
+
 func (l *eventLog) truncateLocked() {
+	if !l.recordLocked(outputChange{Stream: EventTruncated}) {
+		return
+	}
+	l.appendTruncationLocked()
+}
+
+func (l *eventLog) appendTruncationLocked() {
 	l.truncated = true
 	l.appendLocked(Event{Type: EventTruncated, LimitBytes: MaxOutputBytes})
-	l.outputEvents = MaxOutputEvents
 }
 
 func (l *eventLog) appendLocked(ev Event) {
+	if l.failure != nil {
+		l.notifyLocked()
+		return
+	}
 	l.nextID++
 	ev.ID = l.nextID
 	l.events = append(l.events, ev)
@@ -223,7 +266,7 @@ func (l *eventLog) eventsAfterLocked(after uint64) ([]Event, bool) {
 			i = int(after - first + 1)
 		}
 	}
-	events := append([]Event(nil), l.events[i:]...)
+	events := slices.Clone(l.events[i:])
 	if n := len(events); n > 0 && events[n-1].Type == EventComplete && events[n-1].Execution != nil {
 		stdout, stderr, truncated := l.outputLocked()
 		ex := *events[n-1].Execution
@@ -236,6 +279,11 @@ func (l *eventLog) eventsAfterLocked(after uint64) ([]Event, bool) {
 func (l *eventLog) wait(ctx context.Context, after uint64) ([]Event, bool, error) {
 	for {
 		l.mu.Lock()
+		if l.failure != nil {
+			err := l.failure
+			l.mu.Unlock()
+			return nil, false, err
+		}
 		events, done := l.eventsAfterLocked(after)
 		ch := l.changed
 		l.mu.Unlock()

@@ -119,6 +119,11 @@ jobs:
           go build -cover -covermode=atomic -coverpkg=./... -o artifacts/e2b-setup/execletd "./cmd/$DAEMON"
           GOCOVERDIR="$PWD/artifacts/operations-coverage" python scripts/e2e-operations.py --server artifacts/e2b-setup/execletd \
             --image "$SANDBOX_E2B_IMAGE" --out artifacts/operations
+      - name: single-host live execution recovery
+        if: needs.profile.outputs.guest == 'true' && hashFiles('scripts/e2e-recovery.py') != ''
+        run: |
+          GOCOVERDIR="$PWD/artifacts/operations-coverage" python scripts/e2e-recovery.py --server artifacts/e2b-setup/execletd \
+            --image "$SANDBOX_E2B_IMAGE" --out artifacts/operations/recovery-acceptance.json
       - uses: actions/upload-artifact@v4
         if: needs.profile.outputs.guest == 'true'
         with:

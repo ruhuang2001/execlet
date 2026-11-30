@@ -135,7 +135,7 @@ func (s *Sandboxes) openTerminal(ctx context.Context, sandboxID string, spec Exe
 	defer cancel()
 	for _, ex := range sb.running {
 		ex.mu.Lock()
-		ex.terminalOverlap = true
+		ex.oomAttributionUncertain = true
 		ex.mu.Unlock()
 	}
 	if err := b.OpenTerminal(ctx, sb.container, id, spec, cmp.Or(size.Rows, 24), cmp.Or(size.Cols, 80)); err != nil {

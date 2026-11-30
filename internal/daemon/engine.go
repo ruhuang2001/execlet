@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"path"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ type execution struct {
 	persist        func(Execution, []Event) error
 	forget         func() error
 	outputLost     bool
+	recoveryToken  string
 
 	startedAt time.Time
 	finished  *time.Time
@@ -47,10 +50,10 @@ type execution struct {
 	deadline *time.Time
 	timedOut bool
 
-	proc            Process
-	oomBaseline     int64
-	terminalOverlap bool
-	done            chan struct{}
+	proc                    Process
+	oomBaseline             int64
+	oomAttributionUncertain bool
+	done                    chan struct{}
 }
 
 func (ex *execution) setIntent(reason Reason) {
@@ -101,6 +104,7 @@ func (ex *execution) finish(at time.Time, exitCode int, outcome ExecOutcome) boo
 		events := append(append([]Event(nil), ex.log.events...), Event{ID: ex.log.nextID + 1, Type: EventComplete, Execution: &terminal})
 		terminal.OutputTruncated = ex.log.truncated
 		if err := ex.persist(terminal, events); err != nil {
+			ex.log.failure = errorf(CodeUnavailable, "cannot persist execution outcome")
 			ex.reason = new(ReasonUnknown)
 			ex.exitCode = nil
 			ex.log.truncated = true
@@ -198,8 +202,8 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 	if req.IdempotencyKey != "" && len(req.IdempotencyKey) > MaxIdempotencyKey {
 		return Execution{}, false, errorf(CodeInvalidRequest, "idempotency_key exceeds %d characters", MaxIdempotencyKey)
 	}
-	if req.TimeoutSeconds != nil && *req.TimeoutSeconds < 0 {
-		return Execution{}, false, errorf(CodeInvalidRequest, "timeout_seconds must not be negative")
+	if req.TimeoutSeconds != nil && (*req.TimeoutSeconds < 0 || int64(*req.TimeoutSeconds) > math.MaxInt64/int64(time.Second)) {
+		return Execution{}, false, errorf(CodeInvalidRequest, "timeout_seconds must be within the supported duration range")
 	}
 	if req.TimeoutMS != nil {
 		if req.TimeoutSeconds != nil || *req.TimeoutMS < 0 || *req.TimeoutMS > 9223372036854 || req.Stdin != "" {
@@ -262,6 +266,15 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 		return Execution{}, false, errorf(CodeBusy, "sandbox %s has reached its execution limit", sandboxID)
 	}
 
+	if s.journal != nil && len(sb.executions) >= MaxExecutionsPerSandbox {
+		if oldest := sb.oldestDroppable(); oldest != nil && oldest.recoveryToken != "" {
+			if err := s.acknowledgeJob(ctx, sb, oldest); err != nil {
+				sb.mu.Unlock()
+				return Execution{}, false, errorf(CodeUnavailable, "guest completion acknowledgements pending; retry execution start")
+			}
+		}
+	}
+
 	baseline, oomErr := int64(-1), error(nil)
 	terminalOverlap := false
 	for _, active := range sb.terminals {
@@ -283,15 +296,17 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 		stdinDigest: keyedFingerprint(s.fingerprintKey, []string{req.Stdin}), fingerprintKey: s.fingerprintKey,
 		startedAt: s.now(), state: ExecRunning, log: newEventLog(), logger: contextLogger(ctx), oomBaseline: baseline, done: make(chan struct{}),
 	}
-	ex.terminalOverlap = terminalOverlap
+	ex.oomAttributionUncertain = terminalOverlap
 	ex.log.keepTail = req.OutputTail
 	if req.TimeoutMS != nil {
 		ex.timeoutMS = new(*req.TimeoutMS)
 	}
 	ex.log.onFirstOutput = func() { s.metrics.observe("execlet_first_output_seconds{operation=\"execution\"}", start) }
 	if s.journal != nil {
-		ex.persist = func(snapshot Execution, events []Event) error { return s.saveExecution(ex, snapshot, events) }
-		ex.forget = func() error { return s.forgetExecution(sb, ex) }
+		s.bindExecutionJournal(sb, ex)
+		if s.recoverRunning && s.jobs != nil && sb.agentMode == "guest" && sb.opts.network != NetworkFiltered {
+			ex.recoveryToken = rand.Text()
+		}
 		if err := ex.persist(ex.snapshotLocked(), nil); err != nil {
 			sb.mu.Unlock()
 			return Execution{}, false, errorf(CodeUnavailable, "cannot persist execution intent")
@@ -305,14 +320,22 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 			return Execution{}, false, err
 		}
 	}
+	var guestDeadline *time.Time
+	if ex.recoveryToken != "" && req.TimeoutSeconds != nil && *req.TimeoutSeconds > 0 {
+		guestDeadline = new(ex.startedAt.Add(time.Duration(*req.TimeoutSeconds) * time.Second))
+	}
 	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), BackendCallTimeout)
 	proc, err := s.backend.Exec(startCtx, sb.container, ExecSpec{
-		ExecutionID: ex.id, OutputTail: req.OutputTail,
-		Command:   req.Command,
-		Env:       mergedEnv(sb.opts.env, req.Env),
-		Dir:       req.Cwd,
-		Stdin:     req.Stdin,
-		TimeoutMS: req.TimeoutMS,
+		ExecutionID:      ex.id,
+		OutputTail:       req.OutputTail,
+		RecoveryToken:    ex.recoveryToken,
+		RecoveryDeadline: guestDeadline,
+		RecoveryGrace:    s.cancelGrace,
+		Command:          req.Command,
+		Env:              mergedEnv(sb.opts.env, req.Env),
+		Dir:              req.Cwd,
+		Stdin:            req.Stdin,
+		TimeoutMS:        req.TimeoutMS,
 	})
 	cancel()
 	startErr := err
@@ -354,7 +377,7 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 	}
 
 	ex.proc = proc
-	if req.TimeoutSeconds != nil && *req.TimeoutSeconds > 0 {
+	if ex.recoveryToken == "" && req.TimeoutSeconds != nil && *req.TimeoutSeconds > 0 {
 		deadline := s.now().Add(time.Duration(*req.TimeoutSeconds) * time.Second)
 		ex.deadline = &deadline
 	}
@@ -429,11 +452,11 @@ func (s *Sandboxes) run(ctx context.Context, sb *sandbox, ex *execution) {
 	ex.mu.Lock()
 	intent := ex.intent
 	baseline := ex.oomBaseline
-	overlap := ex.terminalOverlap
+	uncertainOOM := ex.oomAttributionUncertain
 	ex.mu.Unlock()
 
 	var outcome ExecOutcome
-	if sb.opts.maxConcurrentExecutions == 1 && !overlap {
+	if sb.opts.maxConcurrentExecutions == 1 && !uncertainOOM {
 		outcome = classify(context.WithoutCancel(context.Background()), s.backend, sb.container, baseline, exitCode, intent, s.sleep)
 	} else {
 		outcome = classifyWithAttribution(context.WithoutCancel(context.Background()), s.backend, sb.container, baseline, exitCode, intent, s.sleep, false)
@@ -450,7 +473,7 @@ func (s *Sandboxes) run(ctx context.Context, sb *sandbox, ex *execution) {
 
 	now := s.now()
 	sb.mu.Lock()
-	if outcome.Reason == ReasonOOM && ex.terminalOverlap {
+	if outcome.Reason == ReasonOOM && ex.oomAttributionUncertain {
 		outcome = classifyWithAttribution(context.Background(), s.backend, sb.container, -1, exitCode, intent, s.sleep, false)
 	}
 	if errors.Is(waitErr, ErrGuestLost) && sb.state != StateKilled && !outcome.SandboxLost {
@@ -466,6 +489,9 @@ func (s *Sandboxes) run(ctx context.Context, sb *sandbox, ex *execution) {
 		delete(sb.running, ex.id)
 		sb.lastActivity = now
 		_ = s.saveSandboxLocked(sb)
+		if ex.recoveryToken != "" && s.durableReady() == nil && !outcome.SandboxLost {
+			_ = s.acknowledgeJob(ctx, sb, ex)
+		}
 	}
 	if outcome.SandboxLost {
 		_ = s.terminateLocked(context.WithoutCancel(context.Background()), sb, KillEvicted)
@@ -531,13 +557,19 @@ func (s *Sandboxes) CancelExecution(ctx context.Context, sandboxID, executionID 
 		ex.intent = pending
 	}
 	ex.mu.Unlock()
-	if err := ex.proc.Signal(SignalTerm); CodeOf(err) == CodeInvalidState {
+	var signalErr error
+	if proc, ok := ex.proc.(GracefulCanceler); ok {
+		signalErr = proc.CancelWithGrace(s.cancelGrace)
+	} else {
+		signalErr = ex.proc.Signal(SignalTerm)
+	}
+	if CodeOf(signalErr) == CodeInvalidState {
 		ex.mu.Lock()
 		if ex.intent == pending {
 			ex.intent = nil
 		}
 		ex.mu.Unlock()
-		return Execution{}, err
+		return Execution{}, signalErr
 	}
 	if s.waitDone(cleanup, ex.done, s.cancelGrace) {
 		return ex.snapshot(), nil
@@ -665,6 +697,9 @@ type Stream struct {
 }
 
 func (s *Sandboxes) Events(sandboxID, executionID string, lastEventID uint64) (*Stream, error) {
+	if err := s.durableReady(); err != nil {
+		return nil, err
+	}
 	_, ex, err := s.execution(sandboxID, executionID)
 	if err != nil {
 		return nil, err

@@ -41,6 +41,9 @@ Use the docs at the release tag for the released contract; the links below descr
 - Create, pause, resume, and remove sandboxes with resource and lifetime limits.
 - Run commands with deadlines, cancellation, and bounded concurrent execution.
   Stream stdout and stderr and reconnect using the last event ID.
+- Persist output with `-state-dir`. Add `-recover-running` to reconnect to
+  eligible guest commands after a daemon crash on the same Docker host. Run
+  `make recovery-e2e` to reproduce the [two-crash recovery test](docs/testing/README.md#reproduce-single-host-recovery).
 - Read and write files, list directories, and transfer validated tar archives.
 - Reuse files across sandboxes with [persistent volumes](docs/operations.md#persistent-volumes)
   on the local Linux Docker host.
@@ -58,7 +61,7 @@ Use the docs at the release tag for the released contract; the links below descr
 | Give an agent a Python tool | [`run_python` example](examples/agent-tool/README.md) |
 | Connect an MCP client | [MCP setup and example](examples/mcp/README.md) |
 | Migrate an E2B basic Sandbox application | [Local migration example](examples/e2b/README.md) and [background command contract](docs/e2b-background-commands.md). This is a subset, not E2B protocol compatibility. |
-| Deploy and operate the daemon | [Policy, network modes, recovery, and metrics](docs/operations.md). State is in memory by default; opt-in recovery does not restore running processes. |
+| Deploy and operate the daemon | [Policy, network modes, recovery, and metrics](docs/operations.md). State is in memory by default. |
 | Contribute or release | [Contributing](CONTRIBUTING.md), [Architecture](docs/design.md), [Versioning and releases](docs/versioning.md) |
 
 ## License

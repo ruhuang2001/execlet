@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -40,16 +41,17 @@ type storedSandbox struct {
 	Executions   []string          `json:"executions"`
 }
 type storedExecution struct {
-	OutputTail  bool      `json:"output_tail,omitzero"`
-	Version     int       `json:"version"`
-	Execution   Execution `json:"execution"`
-	Key         string    `json:"key"`
-	EnvDigest   [32]byte  `json:"env_digest"`
-	EnvCount    int       `json:"env_count"`
-	StdinDigest [32]byte  `json:"stdin_digest"`
-	TimeoutMS   *int64    `json:"timeout_ms"`
-	Events      []Event   `json:"events"`
-	OutputLost  bool      `json:"output_lost"`
+	RecoveryToken string    `json:"recovery_token,omitempty"`
+	OutputTail    bool      `json:"output_tail,omitzero"`
+	Version       int       `json:"version"`
+	Execution     Execution `json:"execution"`
+	Key           string    `json:"key"`
+	EnvDigest     [32]byte  `json:"env_digest"`
+	EnvCount      int       `json:"env_count"`
+	StdinDigest   [32]byte  `json:"stdin_digest"`
+	TimeoutMS     *int64    `json:"timeout_ms"`
+	Events        []Event   `json:"events"`
+	OutputLost    bool      `json:"output_lost"`
 }
 type journalHeader struct {
 	Version int      `json:"version"`
@@ -154,6 +156,10 @@ func (j *Journal) write(name string, value any) (err error) {
 	if err != nil {
 		return err
 	}
+	return j.replaceLocked(name, data)
+}
+
+func (j *Journal) replaceLocked(name string, data []byte) error {
 	f, err := os.CreateTemp(j.dir, ".write-*")
 	if err != nil {
 		return err
@@ -234,18 +240,48 @@ func (s *Sandboxes) saveSandboxExceptLocked(sb *sandbox, omit string) error {
 }
 
 func (s *Sandboxes) forgetExecution(sb *sandbox, ex *execution) error {
+	if ex.recoveryToken != "" && ex.completed() && sb.state != StateKilled {
+		if err := s.acknowledgeJob(context.Background(), sb, ex); err != nil {
+			return err
+		}
+	}
 	if err := s.saveSandboxExceptLocked(sb, ex.id); err != nil {
 		return err
 	}
-	s.journal.remove(sb.id + "-" + ex.id + ".json")
+	s.journal.removeExecution(sb.id, ex.id)
 	return s.journal.health()
 }
+func (j *Journal) removeExecution(sandboxID, executionID string) {
+	base := sandboxID + "-" + executionID
+	j.remove(base + ".json")
+	j.remove(base + ".events")
+}
+
+func (s *Sandboxes) bindExecutionJournal(sb *sandbox, ex *execution) {
+	ex.log.journal = &eventJournal{store: s.journal, name: sb.id + "-" + ex.id + ".events"}
+	s.bindExecutionPersistence(sb, ex)
+}
+
+func (s *Sandboxes) bindExecutionPersistence(sb *sandbox, ex *execution) {
+	ex.persist = func(snapshot Execution, events []Event) error { return s.saveExecution(ex, snapshot, events) }
+	ex.forget = func() error { return s.forgetExecution(sb, ex) }
+}
+
 func (s *Sandboxes) saveExecution(ex *execution, snapshot Execution, events []Event) error {
 	if s.journal == nil {
 		return nil
 	}
 	snapshot.Stdout, snapshot.Stderr = "", ""
-	return s.journal.write(ex.sandboxID+"-"+ex.id+".json", storedExecution{Version: 1, Execution: snapshot, Key: ex.key, EnvDigest: ex.envDigest, EnvCount: ex.envCount, StdinDigest: ex.stdinDigest, TimeoutMS: ex.timeoutMS, Events: events, OutputLost: ex.outputLost, OutputTail: ex.log.keepTail})
+	if snapshot.State == ExecRunning && ex.log.journal.size == 0 {
+		if err := ex.log.journal.checkpoint(ex.log); err != nil {
+			return err
+		}
+	}
+	err := s.journal.write(ex.sandboxID+"-"+ex.id+".json", storedExecution{Version: 2, Execution: snapshot, RecoveryToken: ex.recoveryToken, Key: ex.key, EnvDigest: ex.envDigest, EnvCount: ex.envCount, StdinDigest: ex.stdinDigest, TimeoutMS: ex.timeoutMS, Events: events, OutputLost: ex.outputLost, OutputTail: ex.log.keepTail})
+	if err == nil && snapshot.State == ExecCompleted {
+		s.journal.remove(ex.sandboxID + "-" + ex.id + ".events")
+	}
+	return err
 }
 
 func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBackend) error {
@@ -266,7 +302,7 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 				return fmt.Errorf("read execution record: %w", err)
 			}
 			ex := value.Execution
-			if value.Version != 1 || name != ex.SandboxID+"-"+ex.ID+".json" || !validStateID(ex.ID, "exe_") || !validStateID(ex.SandboxID, "sbx_") || (ex.State != ExecRunning && ex.State != ExecCompleted) {
+			if (value.Version != 1 && value.Version != 2) || name != ex.SandboxID+"-"+ex.ID+".json" || !validStateID(ex.ID, "exe_") || !validStateID(ex.SandboxID, "sbx_") || (ex.State != ExecRunning && ex.State != ExecCompleted) {
 				return errors.New("invalid execution record")
 			}
 			if len(value.Events) > MaxOutputEvents+2 {
@@ -323,6 +359,10 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 			return errors.New("execution record has no sandbox manifest")
 		}
 	}
+	logs, err := j.readEventLogs(entries, executions)
+	if err != nil {
+		return err
+	}
 	owned, err := backend.Owned(ctx, j.owner)
 	if err != nil {
 		return err
@@ -345,6 +385,7 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		}
 	}
 	s.journal = j
+	s.jobs, _ = backend.(ReattachBackend)
 	s.fingerprintKey = j.key
 	slices.SortFunc(sandboxes, func(a, b storedSandbox) int { return a.Sandbox.CreatedAt.Compare(b.Sandbox.CreatedAt) })
 	for _, value := range sandboxes {
@@ -359,40 +400,17 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		slices.SortFunc(items, func(a, b storedExecution) int { return a.Execution.StartedAt.Compare(b.Execution.StartedAt) })
 		for _, item := range items {
 			v := item.Execution
-			ex := &execution{id: v.ID, sandboxID: sb.id, command: v.Command, key: item.Key, envDigest: item.EnvDigest, envCount: item.EnvCount, stdinDigest: item.StdinDigest, timeoutMS: item.TimeoutMS, fingerprintKey: j.key, pid: v.PID, startedAt: v.StartedAt, finished: v.FinishedAt, state: v.State, exitCode: v.ExitCode, reason: v.TerminationReason, log: newEventLog(), done: make(chan struct{})}
+			ex := &execution{id: v.ID, sandboxID: sb.id, command: v.Command, key: item.Key, envDigest: item.EnvDigest, envCount: item.EnvCount, stdinDigest: item.StdinDigest, timeoutMS: item.TimeoutMS, fingerprintKey: j.key, pid: v.PID, startedAt: v.StartedAt, finished: v.FinishedAt, state: v.State, exitCode: v.ExitCode, reason: v.TerminationReason, log: logs[sb.id+"-"+v.ID+".events"], done: make(chan struct{})}
 			if v.Cwd != nil {
 				ex.cwd = *v.Cwd
 			}
-			ex.persist = func(snapshot Execution, events []Event) error { return s.saveExecution(ex, snapshot, events) }
-			ex.forget = func() error { return s.forgetExecution(sb, ex) }
-			ex.outputLost = item.OutputLost || v.State == ExecRunning
-			ex.log.keepTail = item.OutputTail
-			ex.log.stdoutOffset, ex.log.stderrOffset = v.StdoutOffset, v.StderrOffset
-			ex.log.truncated = v.OutputTruncated
-			for _, ev := range item.Events {
-				ex.log.events = append(ex.log.events, ev)
-				ex.log.nextID = ev.ID
-				if ev.Type == EventStdout || ev.Type == EventStderr {
-					ex.log.retained += len(ev.Data)
-					ex.log.outputEvents++
-				}
-				if ev.Type == EventTruncated {
-					ex.log.truncated = true
-				}
-				if ev.Type == EventComplete {
-					ex.log.complete = true
-				}
-			}
-			if ex.log.retained > MaxOutputBytes {
-				return errors.New("excess recovery output")
-			}
+			s.bindExecutionPersistence(sb, ex)
+			ex.recoveryToken = item.RecoveryToken
+			ex.outputLost = item.OutputLost || (item.Version == 1 && v.State == ExecRunning)
 			if v.State == ExecRunning {
-				unsafe = true
-				ex.log.truncated = true
+				sb.running[ex.id] = ex
+				unsafe = unsafe || !s.recoverRunning || s.jobs == nil || ex.recoveryToken == "" || ex.outputLost || sb.agentMode != "guest"
 			} else {
-				if !ex.log.complete || v.FinishedAt == nil || v.TerminationReason == nil {
-					return errors.New("incomplete terminal recovery record")
-				}
 				close(ex.done)
 			}
 			sb.executions = append(sb.executions, ex)
@@ -458,6 +476,13 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 				unsafe = sb.state == StatePaused || adopter.Adopt(ctx, sb.container, spec) != nil
 			}
 		}
+		if !unsafe && len(sb.running) != 0 {
+			attached, err := s.reattachRunning(ctx, sb)
+			if err != nil {
+				return err
+			}
+			unsafe = !attached
+		}
 		if unsafe {
 			sb.state = StateKilled
 			sb.expiresAt = nil
@@ -489,9 +514,15 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		} else {
 			s.reservationLive[sb.id] = true
 		}
+		retryAcknowledgements := !unsafe && s.jobs != nil && sb.state == StateRunning
 		for _, ex := range sb.executions {
-			if ex.state == ExecRunning {
+			if unsafe && ex.state == ExecRunning {
+				delete(sb.running, ex.id)
+				ex.recoveryToken = ""
+				ex.log.markLost()
 				ex.finish(s.now(), -1, ExecOutcome{Reason: ReasonUnknown})
+			} else if retryAcknowledgements && ex.state == ExecCompleted && ex.recoveryToken != "" {
+				retryAcknowledgements = s.acknowledgeJob(ctx, sb, ex) == nil
 			}
 		}
 		delete(ownedSet, sb.container)
@@ -510,7 +541,17 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		return err
 	}
 	s.prune()
-	return s.durableReady()
+	if err := s.durableReady(); err != nil {
+		return err
+	}
+	for _, sb := range s.order {
+		sb.mu.Lock()
+		for _, ex := range sb.running {
+			go s.run(context.WithoutCancel(ctx), sb, ex)
+		}
+		sb.mu.Unlock()
+	}
+	return nil
 }
 
 func (s *Sandboxes) DrainPersistent(ctx context.Context) {
@@ -571,32 +612,50 @@ func recoveredOptions(value storedSandbox) (sandboxOptions, error) {
 
 func validateStoredExecution(value storedExecution) error {
 	v := value.Execution
+	if t := value.RecoveryToken; t != "" && (len(t) < 20 || len(t) > 128 || value.Version < 2) {
+		return errors.New("invalid guest recovery identity")
+	}
 	if len(v.Command) == 0 || v.StartedAt.IsZero() || v.PID < 0 || len(value.Key) > MaxIdempotencyKey || value.EnvCount < 0 || value.EnvCount > MaxEnvEntries {
 		return errors.New("invalid recovered invocation")
 	}
-	bytes, completed := 0, false
+	if v.StdoutOffset < 0 || v.StderrOffset < 0 || max(v.StdoutOffset, v.StderrOffset) > math.MaxInt64-MaxOutputBytes {
+		return errors.New("invalid recovered output offsets")
+	}
+	if (v.StdoutOffset != 0 || v.StderrOffset != 0) && (!value.OutputTail || !v.OutputTruncated) {
+		return errors.New("unexpected recovered output offsets")
+	}
+	bytes, outputEvents := 0, 0
+	completed, truncated := false, false
 	firstID := uint64(1)
 	if value.OutputTail && len(value.Events) > 0 && value.Events[0].Type == EventTruncated && v.OutputTruncated {
 		firstID = value.Events[0].ID
 	}
 	for i, ev := range value.Events {
-		if completed || ev.ID == 0 || ev.ID != firstID+uint64(i) || len(ev.Data) > MaxEventDataBytes {
+		if completed || ev.ID == 0 || ev.ID >= math.MaxUint64-1 || ev.ID != firstID+uint64(i) || len(ev.Data) > MaxEventDataBytes {
 			return errors.New("invalid recovered event order")
 		}
 		switch ev.Type {
 		case EventStdout, EventStderr:
+			if len(ev.Data) == 0 || ev.Execution != nil || ev.LimitBytes != 0 || (truncated && !value.OutputTail) {
+				return errors.New("invalid recovered output event")
+			}
 			bytes += len(ev.Data)
+			outputEvents++
 		case EventTruncated:
+			if truncated || !v.OutputTruncated || ev.Execution != nil || len(ev.Data) != 0 || ev.LimitBytes != MaxOutputBytes {
+				return errors.New("invalid recovered truncation")
+			}
+			truncated = true
 		case EventComplete:
 			completed = true
-			if ev.Execution == nil || !reflect.DeepEqual(*ev.Execution, v) {
+			if len(ev.Data) != 0 || ev.LimitBytes != 0 || ev.Execution == nil || !reflect.DeepEqual(*ev.Execution, v) {
 				return errors.New("invalid recovered terminal event")
 			}
 		default:
 			return errors.New("unknown recovered event")
 		}
 	}
-	if bytes > MaxOutputBytes || (v.State == ExecCompleted) != completed {
+	if outputEvents > MaxOutputEvents || bytes > MaxOutputBytes || (v.State == ExecCompleted) != completed {
 		return errors.New("inconsistent recovered execution output")
 	}
 	if completed && (v.FinishedAt == nil || v.TerminationReason == nil) {

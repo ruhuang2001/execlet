@@ -46,7 +46,7 @@ func (b *Backend) SetGuestAgent(mode string, required bool) error {
 			}
 		}
 		if required && mode == "off" {
-			return errors.New("persistent volumes require an enabled embedded guest agent; build with make build")
+			return errors.New("configured features require an enabled embedded guest agent built with make build")
 		}
 		b.guestMode = mode
 		return nil

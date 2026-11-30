@@ -7,6 +7,15 @@ stronger isolation. See the [failure model index](README.md) for other suites.
 
 Verify that a matching name with a different owner, a different sandbox ID or a missing legacy ID label preserves the original container. A live matching container also keeps its identity. Policy compensation must preserve the same protected fixtures and release its reservation. An exited fixture with both expected labels can be replaced. A lost create acknowledgement requires verified cleanup even when the caller received no Docker ID. Record the fixture and replacement IDs from the Docker Engine and check cleanup by ID.
 
+## Single-host crash recovery
+
+- Read stdout and stderr through the public event stream, kill the daemon, and reconnect with the last observed event ID. Replaying an acknowledged byte twice, dropping it, or reusing its ID for another event fails the run.
+- Keep a process alive across two daemon crashes. Verify its execution ID, one externally visible start, and the stdout and stderr it writes during the outages. A command that completes while disconnected must produce its original exit status.
+- Keep the guest's deadline running during an outage. After reattachment, cancellation must target the original job. Loss of the container or job identity must preserve the journaled output and produce an unknown exit status.
+- Reopen an older journal and exercise conservative recovery. A cursor into an unrecorded stream must fail explicitly. A partial final journal write must leave earlier acknowledged events readable, and a corrupt committed record must prevent adoption.
+- If the guest rejects a completion acknowledgement, retain the terminal outcome and its retry token. A full history of pending acknowledgements must still serve existing idempotency keys and pause new starts until an acknowledgement succeeds.
+- Verify cleanup against Docker's owner label and save the results as a JSON report.
+
 ## Runtime: real Docker behind a private fault proxy
 
 - Normal keyed start and replay execute one side effect and return one identity.

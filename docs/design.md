@@ -28,7 +28,7 @@ This project answers those questions with working code and tests rather than pro
 ## Non-goals
 
 Process checkpoints, secret injection, multi-tenancy, billing, a browser service,
-additional SDK languages, live-process recovery, distributed control state, and
+additional SDK languages, cross-host process recovery, distributed control state, and
 a hardened isolation guarantee are outside the current scope.
 [Persistent volumes](operations.md#persistent-volumes) keep selected files on
 one Linux host. [Filesystem templates and prewarming](operations.md#named-images-and-filesystem-templates)
@@ -350,12 +350,13 @@ HTTP for up to ten seconds, then attempts bounded container removal. Pin
 
 With `-state-dir`, a private, single-writer journal persists start intents and
 terminal output. Recovery validates records before Docker reconciliation,
-preserves eligible idle containers and completed identities, and marks
-interrupted commands `unknown` while removing their containers. Live output
-is not journaled; an old nonzero cursor cannot silently resume across that
-loss. Graceful shutdown preserves idle containers but ends active work. This
-does not restore process memory. [Operations](operations.md) specifies failure
-handling, policy adoption, trust and storage limits.
+preserves eligible idle containers and completed identities, and journals
+bounded live output before exposing its SSE IDs. With `-recover-running` a
+guest proves possession of a per-job recovery token before the daemon
+resumes reading stdout and stderr. An unconfirmed command is marked
+`unknown` and its sandbox retired. Graceful shutdown ends active work.
+[Operations](operations.md#single-host-restart-recovery) specifies failure handling,
+policy adoption, trust and storage limits.
 
 ## Verification
 

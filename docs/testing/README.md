@@ -24,9 +24,26 @@ Each suite below states which wrong implementation it must catch. Assertions liv
 | MCP workspace | Sync that misses deletions or type changes, recovery that adopts another workspace's sandbox, unchanged syncs that still touch the guest | `scripts/e2e-mcp.py`, `scripts/e2e-mcp-workflow.py` ([MCP checks](../../CONTRIBUTING.md#mcp-acceptance-and-measurements)) |
 | Release archive | An archive that needs a source checkout to start, prints something other than what its documentation promises, exits 0 where it promises failure, ships an extra file, or pairs binaries whose versions disagree | `make release-preflight` |
 | Installed repair loop | A failing test that already passes, a repair applied only inside the sandbox, a sync that re-uploads unchanged files, a session that leaves a container | `make pilot` |
-| Capacity and recovery | A command that stops when its client disconnects, a crash that reports a real exit code instead of unknown, a sandbox adopted with work in flight, a soak that leaves cleanup pending | `make soak` |
+| Same-host recovery | Daemon SIGKILL loses or duplicates stdout or stderr, changes SSE cursors, restarts a guest command, or loses its exit status or deadline | `make recovery-e2e` produces `artifacts/recovery/acceptance.json` |
+| Capacity and conservative recovery | A command that stops when its client disconnects, a crash that reports a real exit code instead of unknown, a sandbox adopted with work in flight, a soak that leaves cleanup pending | `make soak` |
 
 A suite that cannot reach its prerequisite (Docker, an image, a pinned reference) reports `not run`, not success. Fault proxies wrap real server or Docker responses; there is no fake-only acceptance path.
+
+## Reproduce single-host recovery
+
+Run these commands from the checkout with Go 1.27+, Python 3.10+ and a running local Docker engine.
+
+```sh
+docker pull python:3.12-alpine
+make recovery-e2e
+```
+
+The suite kills its own daemon twice while one guest command runs, then checks
+its original exit code and replays stdout and stderr from each saved event ID.
+Read `artifacts/recovery/acceptance.json` after the command exits. A successful
+run records `passed: true`, `witness.invocations: 1`, `witness.exit_code: 17`
+and an empty `remaining_owned_containers` list. The report also identifies the
+Docker image digest and daemon binary checksum.
 
 ## Check a release candidate
 

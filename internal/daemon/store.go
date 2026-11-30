@@ -33,6 +33,10 @@ func WithClassifierSleep(f SleepFunc) Option { return func(s *Sandboxes) { s.sle
 
 func WithOwnerLabel(owner string) Option { return func(s *Sandboxes) { s.owner = owner } }
 
+func WithRunningRecovery(enabled bool) Option {
+	return func(s *Sandboxes) { s.recoverRunning = enabled }
+}
+
 func WithCancelGrace(d time.Duration) Option { return func(s *Sandboxes) { s.cancelGrace = d } }
 
 func WithCancelDeadline(d time.Duration) Option { return func(s *Sandboxes) { s.cancelDeadline = d } }
@@ -63,6 +67,8 @@ type Sandboxes struct {
 	metrics        metrics
 	clock          Clock
 	journal        *Journal
+	recoverRunning bool
+	jobs           ReattachBackend
 	volumes        *volumes
 	fingerprintKey [32]byte
 	sleep          SleepFunc
@@ -358,7 +364,7 @@ func (s *Sandboxes) forget(sb *sandbox) bool {
 			return false
 		}
 		for _, ex := range sb.executions {
-			s.journal.remove(sb.id + "-" + ex.id + ".json")
+			s.journal.removeExecution(sb.id, ex.id)
 		}
 		if s.journal.health() != nil {
 			return false

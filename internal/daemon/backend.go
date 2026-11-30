@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"io"
+	"time"
 
 	"github.com/ruhuang2001/execlet/internal/filearchive"
 )
@@ -66,13 +67,21 @@ type ContainerSpec struct {
 }
 
 type ExecSpec struct {
-	OutputTail  bool
-	ExecutionID string
-	Command     []string
-	Env         []string
-	Dir         string
-	Stdin       string
-	TimeoutMS   *int64
+	RecoveryToken    string
+	RecoveryDeadline *time.Time
+	RecoveryGrace    time.Duration
+	OutputTail       bool
+	ExecutionID      string
+	Command          []string
+	Env              []string
+	Dir              string
+	Stdin            string
+	TimeoutMS        *int64
+}
+
+type ReattachBackend interface {
+	Reattach(ctx context.Context, containerID, executionID, token string, pid int, stdoutOffset, stderrOffset int64, outputTail bool) (Process, error)
+	ForgetExecution(ctx context.Context, containerID, executionID, token string) error
 }
 
 type Process interface {
@@ -80,6 +89,10 @@ type Process interface {
 	Stderr() io.Reader
 	Wait() (exitCode int, err error)
 	Signal(sig Signal) error
+}
+
+type GracefulCanceler interface {
+	CancelWithGrace(time.Duration) error
 }
 
 type Backend interface {

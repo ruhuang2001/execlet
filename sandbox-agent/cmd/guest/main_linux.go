@@ -67,13 +67,20 @@ func run(args []string) error {
 		return transfer(args[1:])
 	case "proxy-accept":
 		return proxyAccept()
-	case "connect":
+	case "probe", "connect":
 		runtime.GOMAXPROCS(1)
 		c, err := (&net.Dialer{}).DialContext(context.Background(), "unix", protocol.Socket)
 		if err != nil {
+			if args[0] == "probe" && (errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)) {
+				_, err = io.WriteString(os.Stdout, "missing")
+			}
 			return err
 		}
 		defer func() { _ = c.Close() }()
+		if args[0] == "probe" {
+			_, err = io.WriteString(os.Stdout, "available")
+			return err
+		}
 		go func() { _, _ = io.Copy(c, os.Stdin); _ = c.(*net.UnixConn).CloseWrite() }()
 		_, err = io.Copy(os.Stdout, c)
 		return err
@@ -122,7 +129,7 @@ func serve(path string, id protocol.Identity) error {
 func (s *server) handle(c net.Conn) {
 	defer func() { _ = c.Close() }()
 	for {
-		kind, raw, err := protocol.Read(c)
+		kind, raw, err := protocol.ReadRequest(c)
 		if err != nil {
 			return
 		}
@@ -133,7 +140,7 @@ func (s *server) handle(c net.Conn) {
 		var value any
 		switch kind {
 		case 'H':
-			value = protocol.Result{Version: protocol.Version}
+			value = protocol.Result{Version: protocol.Version, Recoverable: true}
 		case 'S':
 			value, err = stat(req.Path)
 		case 'L':

@@ -188,7 +188,7 @@ and denied private/metadata attempts under none, plus interface evidence. It
 does not exercise every host-service configuration or prove resistance to a
 Docker/kernel escape.
 
-## Conservative restart recovery
+## Single-host restart recovery
 
 Use a stable, unique `-owner` and an absolute `-state-dir` on private local
 storage. Do not share an owner between daemons, even with different state
@@ -197,38 +197,54 @@ lock are private regular files (0600). A kernel file lock prevents a second
 writer; wrong owner, unsupported format or corrupt/missing linked records
 reject startup before Docker reconciliation.
 
-The journal uses atomic replacement with file and directory fsync. It stores
-sandbox metadata, start intents, bounded terminal events, idempotency keys and
-the invocation fingerprint key. It is not encrypted: sandbox environment,
-argv and retained output can contain secrets. Its ancestors and host account
-must be trusted; do not mount it into a guest. Network filesystems, shared
-writers, tamper resistance and storage-version migration are unsupported.
+The journal stores sandbox metadata, execution intents, idempotency keys and
+bounded output on private local storage. It syncs each output change before
+making it observable. Periodic compaction bounds the per-execution event file.
+Completion replaces the live log with the validated terminal record. Keep this
+directory outside the guest because it contains plaintext arguments, sandbox
+environment, output and the credentials used to identify surviving jobs.
 
 On restart, before accepting traffic:
 
 1. Validate the complete record graph and terminal outcome/event agreement.
 2. Reconcile exact owned container IDs. Eligible idle containers retain files
    and completed execution records. Policy mode revalidates limits and budget.
-3. Mark interrupted executions `completed` with reason `unknown`, null exit
-   code and `output_truncated=true`; remove their whole sandbox, including
-   siblings. Never re-execute or infer success from a surviving process.
+3. With `-recover-running`, reattach each eligible execution by proving its
+   identity with the guest agent in the original running container. The guest
+   can also return the result of a job that finished during the outage.
+   Otherwise retire the affected sandbox and record interrupted executions as
+   `unknown` with a null exit code and incomplete output.
 4. Remove owned orphans and unsafe containers. Failure to establish a safe
    state refuses admission rather than silently ignoring resources.
 
-Completed IDs, outcomes, retained output and idempotency keys survive subject
-to normal retention. Live output is not journaled. A nonzero SSE cursor into
-lost live output returns `409 invalid_state`; reading the snapshot or starting
-from zero exposes the unknown/truncated result, not a complete transcript.
-Policy mode removes paused containers because it cannot run its enforcement
-probe without resuming them. Without policy, an otherwise eligible paused
-container can be preserved.
+To enable job reattachment, start the original and replacement daemon with
+the same options and Docker engine.
 
-Graceful shutdown retains idle containers but terminates active work within
-the cleanup budget. A crash before terminal persistence leaves uncertainty,
-even if the command actually finished. These are **control-record recovery
-and idle-container adoption**, not live-process takeover, memory checkpoints,
-durable full logs, or E2B persistence parity. Fresh-client background attachment
-is supported while the owning daemon remains alive.
+```sh
+./bin/execletd -owner local-worker -state-dir "$HOME/.local/state/execlet" -recover-running
+```
+
+With just `-state-dir`, acknowledged output and its SSE IDs also survive a
+crash. Reconnect to the same execution with `Last-Event-ID`. The 1 MiB and
+event-count limits still apply. Tail-mode readers behind the retained window
+receive a truncation marker. Old-format records for interrupted work retain
+their original `409 invalid_state` behavior for nonzero cursors.
+
+`-recover-running` requires `-guest-agent auto`. Native CLI/SDK executions
+and managed background commands started in an eligible guest keep their
+execution ID, idempotency key, original deadline and retained output. The
+guest holds the exit status until the daemon durably records it. Recovery
+does not issue another start. A transient Docker transport failure can
+prevent startup until connectivity returns. An unverified job, an expired
+sandbox, a filtered network, a paused busy container, or an active interactive
+terminal causes conservative retirement of the affected sandbox. Graceful
+shutdown still terminates active work. Process checkpoints and transfer to a
+second host have a separate [design](checkpoint-and-failover.md).
+
+After reattachment an unexplained exit 137 is classified as `unknown` because
+the daemon lacks continuous OOM attribution across the outage. If the guest
+cannot acknowledge cleanup and its execution history is full, new starts
+return 503. A retry with an existing idempotency key still reads that execution.
 
 A journal write failure closes `/readyz` and new sandbox/execution admission
 and never acknowledges an unpersisted successful completion. Repair storage,
@@ -323,7 +339,8 @@ binary, image and resource limits when comparing runs.
 Two separate probes check recovery. A new client sees the command still running
 after its observer disconnects, then explicitly cancels it. Halfway through the
 load test, workers drain. The harness kills the daemon with one known command
-running and restarts it with the same journal and owner. The interrupted result
+running and restarts it with the same journal and owner, using conservative
+recovery without `-recover-running`. The interrupted result
 must be `unknown`, with no exit code and truncated output; its sandbox must be
 `killed` and its container gone. The report separates restart-to-ready time from
 steady-state throughput. It does **not** measure requests arriving during an

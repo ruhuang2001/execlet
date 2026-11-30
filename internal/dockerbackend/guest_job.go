@@ -2,9 +2,11 @@ package dockerbackend
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/ruhuang2001/execlet/internal/daemon"
@@ -12,13 +14,17 @@ import (
 )
 
 type guestProcess struct {
-	g              *guestSession
-	id             string
-	pid            int
-	stdout, stderr *bufferedStream
-	done           chan struct{}
-	result         protocol.Result
-	err            error
+	g                          *guestSession
+	id                         string
+	pid                        int
+	stdout, stderr             *bufferedStream
+	done                       chan struct{}
+	result                     protocol.Result
+	err                        error
+	token                      string
+	stdoutOffset, stderrOffset int64
+	ordered                    bool
+	once                       sync.Once
 }
 
 func (b *Backend) execGuest(ctx context.Context, g *guestSession, spec daemon.ExecSpec) (daemon.Process, error) {
@@ -32,30 +38,100 @@ func (b *Backend) execGuest(ctx context.Context, g *guestSession, spec daemon.Ex
 		g.closeReader(id)
 		return nil, err
 	}
-	req := protocol.Request{ID: id, Op: "start", OutputTail: spec.OutputTail, Command: spec.Command, Env: spec.Env, Dir: spec.Dir, TimeoutMS: *spec.TimeoutMS}
+	if spec.RecoveryToken != "" && (!hello.Recoverable || hello.Version != protocol.Version) {
+		g.closeReader(id)
+		return nil, &daemon.Error{Code: daemon.CodeInvalidState, Message: "guest agent does not support durable executions"}
+	}
+	req := protocol.Request{ID: id, Op: "start", OutputTail: spec.OutputTail, Command: spec.Command, Env: spec.Env, Dir: spec.Dir, Stdin: spec.Stdin, RecoveryToken: spec.RecoveryToken}
+	if spec.TimeoutMS != nil {
+		req.TimeoutMS = *spec.TimeoutMS
+	}
+	if spec.RecoveryDeadline != nil {
+		req.RecoveryDeadline = *spec.RecoveryDeadline
+		req.CancelGraceNS = int64(spec.RecoveryGrace)
+	}
 	var result protocol.Result
 	if err := g.call(ctx, 'C', req, &result); err != nil {
-		var known *daemon.Error
-		if errors.As(err, &known) {
+		if _, known := errors.AsType[*daemon.Error](err); known {
 			g.closeReader(id)
 			return nil, err
+		}
+		if spec.RecoveryToken != "" {
+			g.closeReader(id)
+			check, cancel := context.WithTimeout(context.WithoutCancel(ctx), daemon.BackendCallTimeout)
+			defer cancel()
+			proc, err := b.Reattach(check, g.id, id, spec.RecoveryToken, 0, 0, 0, spec.OutputTail)
+			if err != nil {
+				return nil, errors.Join(daemon.ErrStartUnconfirmed, err)
+			}
+			return proc, nil
 		}
 		if err = g.call(context.WithoutCancel(ctx), 'C', protocol.Request{ID: id, Op: "read"}, &result); err != nil {
 			g.closeReader(id)
 			return nil, errors.Join(daemon.ErrStartUnconfirmed, err)
 		}
 	}
-	p := &guestProcess{g: g, id: id, pid: result.PID, stdout: newBufferedStream(), stderr: newBufferedStream(), done: make(chan struct{})}
-	go p.follow(spec.OutputTail)
+	p := newGuestProcess(g, id, spec.RecoveryToken, result.PID, 0, 0, spec.OutputTail)
+	p.observe()
 	return p, nil
 }
-func (p *guestProcess) follow(orderedTail bool) {
+
+func newGuestProcess(g *guestSession, id, token string, pid int, stdoutOffset, stderrOffset int64, tail bool) *guestProcess {
+	return &guestProcess{g: g, id: id, token: token, pid: pid, stdoutOffset: stdoutOffset, stderrOffset: stderrOffset,
+		ordered: tail || token != "", stdout: newBufferedStream(), stderr: newBufferedStream(), done: make(chan struct{})}
+}
+
+func (b *Backend) Reattach(ctx context.Context, containerID, executionID, token string, pid int, stdoutOffset, stderrOffset int64, outputTail bool) (daemon.Process, error) {
+	g := b.guest(containerID)
+	if g == nil || executionID == "" || token == "" {
+		return nil, &daemon.Error{Code: daemon.CodeInvalidState, Message: "missing durable guest identity"}
+	}
+	var hello protocol.Result
+	if err := g.call(ctx, 'H', protocol.Request{}, &hello); err != nil {
+		if status, probeErr := b.captureExec(ctx, containerID, "0:0", []string{protocol.Binary, "probe"}, 4096); probeErr == nil && string(status) == "missing" {
+			return nil, &daemon.Error{Code: daemon.CodeNotFound, Message: "guest agent socket is gone"}
+		}
+		return nil, err
+	}
+	if !hello.Recoverable || hello.Version != protocol.Version {
+		return nil, &daemon.Error{Code: daemon.CodeInvalidState, Message: "guest agent cannot reattach executions"}
+	}
+	req := protocol.Request{ID: executionID, Op: "reattach", Challenge: rand.Text(), Offset: stdoutOffset, ErrOffset: stderrOffset, OutputTail: outputTail}
+	var identity protocol.Result
+	if err := g.call(ctx, 'C', req, &identity); err != nil {
+		return nil, err
+	}
+	if identity.PID <= 0 || (pid != 0 && identity.PID != pid) || !hmac.Equal(identity.Proof, protocol.RecoveryProof(token, req.Challenge)) {
+		return nil, &daemon.Error{Code: daemon.CodeInvalidState, Message: "guest execution identity mismatch"}
+	}
+	return newGuestProcess(g, executionID, token, identity.PID, stdoutOffset, stderrOffset, outputTail), nil
+}
+
+func (b *Backend) ForgetExecution(ctx context.Context, containerID, executionID, token string) error {
+	g := b.guest(containerID)
+	if g == nil || token == "" {
+		return &daemon.Error{Code: daemon.CodeInvalidState, Message: "missing durable guest identity"}
+	}
+	var result protocol.Result
+	err := g.call(ctx, 'C', protocol.Request{ID: executionID, Op: "forget", RecoveryToken: token}, &result)
+	if daemon.CodeOf(err) == daemon.CodeNotFound {
+		return nil
+	}
+	if err == nil && !result.Done {
+		return &daemon.Error{Code: daemon.CodeInvalidState, Message: "guest execution is still running"}
+	}
+	return err
+}
+
+func (p *guestProcess) observe() { p.once.Do(func() { go p.follow() }) }
+
+func (p *guestProcess) follow() {
 	defer close(p.done)
 	defer func() { _ = p.stdout.Close() }()
 	defer func() { _ = p.stderr.Close() }()
 	reader := p.g.reader(p.id)
 	defer p.g.closeReader(p.id)
-	req := protocol.Request{ID: p.id, Op: "read", WaitMS: 750}
+	req := protocol.Request{ID: p.id, Op: "read", WaitMS: 750, RecoveryToken: p.token, Offset: p.stdoutOffset, ErrOffset: p.stderrOffset}
 	idleDelay := time.Millisecond
 	for {
 		var result protocol.Result
@@ -82,18 +158,20 @@ func (p *guestProcess) follow(orderedTail bool) {
 			p.stderr.waitForNextRead()
 		}
 		_, _ = p.stdout.Write(result.Stdout)
-		if orderedTail && len(result.Stdout) != 0 {
+		if p.ordered && len(result.Stdout) != 0 {
 			p.stdout.waitForNextRead()
 		}
 		_, _ = p.stderr.Write(result.Stderr)
-		if orderedTail && len(result.Stderr) != 0 {
+		if p.ordered && len(result.Stderr) != 0 {
 			p.stderr.waitForNextRead()
 		}
 		req.Offset = max(outEnd, result.Next)
 		req.ErrOffset = max(errEnd, result.ErrNext)
 		if result.Done && len(result.Stdout) == 0 && len(result.Stderr) == 0 {
 			p.result = result
-			_ = p.g.call(context.Background(), 'C', protocol.Request{ID: p.id, Op: "forget"}, &result)
+			if p.token == "" {
+				_ = p.g.call(context.Background(), 'C', protocol.Request{ID: p.id, Op: "forget"}, &result)
+			}
 			return
 		}
 		if len(result.Stdout) == 0 && len(result.Stderr) == 0 && !result.Done {
@@ -104,26 +182,27 @@ func (p *guestProcess) follow(orderedTail bool) {
 		}
 	}
 }
-func (p *guestProcess) Stdout() io.Reader { return p.stdout }
-func (p *guestProcess) Stderr() io.Reader { return p.stderr }
+func (p *guestProcess) Stdout() io.Reader { p.observe(); return p.stdout }
+func (p *guestProcess) Stderr() io.Reader { p.observe(); return p.stderr }
 func (p *guestProcess) PID() int          { return p.pid }
 func (p *guestProcess) TimedOut() bool    { <-p.done; return p.result.Reason == "timeout" }
 func (p *guestProcess) Killed() bool      { <-p.done; return p.result.Reason == "canceled" }
 func (p *guestProcess) Wait() (int, error) {
+	p.observe()
 	<-p.done
 	if p.err != nil {
 		return -1, p.err
 	}
 	return p.result.ExitCode, nil
 }
-func (p *guestProcess) signal(op string) (bool, error) {
+func (p *guestProcess) signal(op string, grace time.Duration) (bool, error) {
 	select {
 	case <-p.done:
 		return false, nil
 	default:
 	}
 	var result protocol.Result
-	err := p.g.call(context.Background(), 'K', protocol.Request{ID: p.id, Op: op}, &result)
+	err := p.g.call(context.Background(), 'K', protocol.Request{ID: p.id, Op: op, RecoveryToken: p.token, CancelGraceNS: int64(grace)}, &result)
 	if daemon.CodeOf(err) == daemon.CodeNotFound {
 		<-p.done
 		return false, p.err
@@ -135,10 +214,18 @@ func (p *guestProcess) Signal(sig daemon.Signal) error {
 	if sig == daemon.SignalTerm {
 		op = "term"
 	}
-	_, err := p.signal(op)
+	_, err := p.signal(op, 0)
 	return err
 }
-func (p *guestProcess) KillManaged() (bool, error) { return p.signal("kill") }
+func (p *guestProcess) KillManaged() (bool, error) { return p.signal("kill", 0) }
+
+func (p *guestProcess) CancelWithGrace(grace time.Duration) error {
+	if p.token == "" {
+		return p.Signal(daemon.SignalTerm)
+	}
+	_, err := p.signal("cancel", grace)
+	return err
+}
 
 func (b *Backend) terminal(ctx context.Context, container string, req protocol.Request) (protocol.Result, error) {
 	var result protocol.Result

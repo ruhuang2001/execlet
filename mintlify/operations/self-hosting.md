@@ -52,7 +52,8 @@ independently isolated deployment for separate trust domains.
 | `-addr` | Listen address; defaults to `127.0.0.1:8080` |
 | `-docker` | Unix socket path; defaults to the `unix://` path in `DOCKER_HOST`, or `/var/run/docker.sock` |
 | `-policy` | Absolute path to the admission policy; absent means no aggregate limits |
-| `-state-dir` | Private directory enabling conservative restart recovery |
+| `-state-dir` | Private local directory for output and restart recovery |
+| `-recover-running` | Reattach guest jobs after a crash on the same host, with `-state-dir` and `-guest-agent auto` |
 | `-owner` | Stable label for container cleanup and adoption; defaults to `-addr`, never share it between daemons on the same engine |
 | `-guest-agent` | `auto` (default) or `off`; filtered egress and runsc require the guest agent |
 

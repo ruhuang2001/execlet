@@ -85,12 +85,18 @@ func (sb *sandbox) oldestDroppable() *execution {
 		ex.mu.Unlock()
 	}
 
+	var pending *execution
 	for _, ex := range sb.executions {
 		if ex != newestCompleted && sb.running[ex.id] == nil && ex.completed() {
-			return ex
+			if ex.recoveryToken == "" || sb.state == StateKilled {
+				return ex
+			}
+			if pending == nil {
+				pending = ex
+			}
 		}
 	}
-	return nil
+	return pending
 }
 
 func (sb *sandbox) dropOldestLocked() (int, bool) {

@@ -1,0 +1,349 @@
+"""Real Docker recovery acceptance.
+
+Failure scenarios:
+* A daemon SIGKILL loses previously delivered output or reassigns its SSE IDs.
+* Output generated during two outages disappears, repeats, or changes streams.
+* Retrying a start executes the command twice or resumes a different process.
+* A process that exits while the host daemon is down loses its real exit status.
+* Restart resets an execution deadline, or a recovered job ignores cancellation.
+* SIGKILL between TERM and KILL strands a job that catches TERM.
+* Loss of the exact container produces a successful result or replays a command.
+* Recovery leaks containers after the recovered sandbox is removed.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import re
+import tempfile
+import time
+from http.client import HTTPConnection
+from pathlib import Path
+
+from host_harness import Daemon, checksum, report
+
+
+WORKLOAD = """
+import os, secrets, sys, time
+from pathlib import Path
+
+with open('/tmp/recovery-invocations', 'a') as counter:
+    print(os.getpid(), file=counter)
+assert sys.stdin.read() == "native stdin with EOF"
+witness = secrets.token_hex(16)
+for phase in ('before', 'offline-1', 'online', 'offline-2'):
+    if phase != 'before':
+        while not Path('/tmp/go-' + phase).exists():
+            time.sleep(.025)
+    for output in (sys.stdout, sys.stderr):
+        print(phase, witness, output.name, file=output, flush=True)
+    Path('/tmp/done-' + phase).touch()
+sys.exit(17)
+"""
+
+
+def request(daemon, method, path, body=None):
+    conn = HTTPConnection("127.0.0.1", daemon.port, timeout=12)
+    try:
+        conn.request(method, path, None if body is None else json.dumps(body), {
+            "Authorization": "Bearer " + daemon.api_key, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        data = response.read()
+        assert 200 <= response.status < 300, (method, path, response.status, data)
+        return json.loads(data) if data else None
+    finally:
+        conn.close()
+
+
+def events(daemon, path, *, after=0, until=None):
+    headers = {"Authorization": "Bearer " + daemon.api_key, "Last-Event-ID": str(after)}
+    conn = HTTPConnection("127.0.0.1", daemon.port, timeout=15)
+    result = []
+    try:
+        conn.request("GET", path + "/events", headers=headers)
+        response = conn.getresponse()
+        assert response.status == 200, (path, response.status, response.read())
+        fields = {}
+        while line := response.readline():
+            line = line.decode().rstrip("\r\n")
+            if line:
+                name, _, value = line.partition(": ")
+                fields[name] = value
+            elif "id" in fields:
+                result.append({"id": int(fields["id"]), "type": fields["event"],
+                               "data": json.loads(fields["data"])})
+                fields = {}
+                if until and until(result):
+                    break
+        if until:
+            assert until(result), result
+        return result
+    finally:
+        conn.close()
+
+
+def snapshot(daemon, path, predicate):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        value = request(daemon, "GET", path)
+        if predicate(value):
+            return value
+        time.sleep(.05)
+    raise AssertionError((path, value))
+
+
+def sandbox(daemon, image):
+    result = request(daemon, "POST", "/v1/sandboxes", {"image": image, "network": "none"})
+    container, = daemon.owned(result["id"])
+    return "/v1/sandboxes/" + result["id"], container
+
+
+def start(daemon, base, payload):
+    result = request(daemon, "POST", base + "/executions", payload)
+    return base + "/executions/" + result["id"]
+
+
+def output(records, stream):
+    return "".join(r["data"]["data"] for r in records if r["type"] == stream)
+
+
+def verify_replay(daemon, path, records):
+    ids = [r["id"] for r in records]
+    assert ids == list(range(1, len(records) + 1)), ids
+    assert [r["type"] for r in records].count("complete") == 1 and records[-1]["type"] == "complete"
+    for i, cursor in enumerate(ids):
+        assert events(daemon, path, after=cursor) == records[i + 1:], cursor
+
+
+def outage(daemon, image, evidence, state):
+    base, container = sandbox(daemon, image)
+    payload = {"command": ["python3", "-u", "-c", WORKLOAD], "idempotency_key": "witness",
+               "stdin": "native stdin with EOF"}
+    path = start(daemon, base, payload)
+    prefix = events(daemon, path, until=lambda rows: all(
+        "\n" in output(rows, stream) for stream in ("stdout", "stderr")))
+    first = re.fullmatch(r"before ([0-9a-f]{32}) <stdout>\n", output(prefix, "stdout"))
+    assert first, prefix
+    witness = first[1]
+    for phase in ("offline-1", "online", "offline-2"):
+        offline = phase.startswith("offline")
+        if offline:
+            daemon.stop(crash=True)
+        daemon.docker("exec", container, "touch", "/tmp/go-" + phase)
+        daemon.docker("exec", container, "sh", "-ec",
+                      'until test -f "/tmp/done-$1"; do sleep .05; done', "sh", phase)
+        if phase == "offline-1":
+            intent = state / (base.split("/")[-1] + "-" + path.split("/")[-1] + ".json")
+            saved = json.loads(intent.read_bytes())
+            saved["execution"].pop("pid", None)
+            intent.write_text(json.dumps(saved))
+        if phase == "offline-2":
+            daemon.docker("exec", container, "sh", "-ec",
+                          'read pid < /tmp/recovery-invocations; '
+                          'while test -d "/proc/$pid"; do sleep .05; done')
+        if offline:
+            daemon.start()
+        assert start(daemon, base, payload) == path
+        if phase != "offline-2":
+            observed = events(daemon, path, until=lambda rows: all(
+                phase in output(rows, stream) for stream in ("stdout", "stderr")))
+            assert observed[:len(prefix)] == prefix
+            prefix = observed
+    done = snapshot(daemon, path, lambda value: value["state"] == "completed")
+    assert done["exit_code"] == 17 and done["termination_reason"] == "exited", done
+    records = events(daemon, path)
+    assert records[:len(prefix)] == prefix
+    assert records[-1]["data"]["id"] == done["id"]
+    for stream in ("stdout", "stderr"):
+        expected = "".join(f"{phase} {witness} <{stream}>\n"
+                           for phase in ("before", "offline-1", "online", "offline-2"))
+        assert done[stream] == output(records, stream) == expected, (stream, done, records)
+    pids = daemon.docker("exec", container, "cat", "/tmp/recovery-invocations").splitlines()
+    assert len(pids) == 1 and pids[0].isdigit(), pids
+    verify_replay(daemon, path, records)
+    daemon.stop(crash=True)
+    daemon.start()
+    assert events(daemon, path) == records
+    evidence["witness"] = {"execution_id": done["id"], "events": records, "exit_code": 17,
+                           "invocations": len(pids), "guest_pid": int(pids[0]), "recovered_without_saved_pid": True}
+    request(daemon, "DELETE", base)
+
+
+def interrupted(daemon, image, case):
+    base, container = sandbox(daemon, image)
+    code = "import time; print('started'); time.sleep(90)"
+    deadline = {"timeout_seconds": 120}
+    if case in ("timeout", "managed-timeout"):
+        code = """
+import os, signal, sys, time
+from pathlib import Path
+def cleanup(*_):
+    print("cleanup", flush=True)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, cleanup)
+Path("/tmp/deadline-pid").write_text(str(os.getpid()))
+print("started", flush=True)
+time.sleep(90)
+"""
+        deadline = {"timeout_seconds": 3} if case == "timeout" else {"timeout_ms": 3000}
+    path = start(daemon, base, {"command": ["python3", "-u", "-c", code], **deadline})
+    snapshot(daemon, path, lambda value: value["stdout"] == "started\n")
+    daemon.stop(crash=True)
+    if case == "missing-container":
+        daemon.docker("rm", "-f", container)
+    elif case == "missing-guest":
+        daemon.docker("exec", "-u", "0", container, "rm", "/run/execlet/agent.sock")
+    elif case in ("timeout", "managed-timeout"):
+        daemon.docker("exec", container, "sh", "-ec",
+                      'pid=$(cat /tmp/deadline-pid); while test -d "/proc/$pid"; do sleep .05; done',
+                      timeout=12)
+    daemon.start()
+    if case == "cancel":
+        request(daemon, "POST", path + "/cancel")
+    done = snapshot(daemon, path, lambda value: value["state"] == "completed")
+    reason = {"timeout": "timeout", "managed-timeout": "timeout", "cancel": "canceled"}.get(case, "unknown")
+    expected_output = "started\ncleanup\n" if case == "timeout" else "started\n"
+    assert done["termination_reason"] == reason and done["stdout"] == expected_output, done
+    if reason == "timeout":
+        assert done["exit_code"] == (0 if case == "timeout" else 137), done
+    if reason == "unknown":
+        assert done["exit_code"] is None and done["output_truncated"], done
+        assert request(daemon, "GET", base)["state"] == "killed"
+    else:
+        request(daemon, "DELETE", base)
+    daemon.require_empty()
+    return {"execution_id": done["id"], "termination_reason": reason, "exit_code": done["exit_code"],
+            "stdout": done["stdout"]}
+
+
+def cancel_during_outage(daemon, image):
+    code = """
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: Path('/tmp/term-received').touch())
+print(os.getpid(), flush=True)
+while True:
+    time.sleep(1)
+"""
+    base, container = sandbox(daemon, image)
+    path = start(daemon, base, {"command": ["python3", "-u", "-c", code], "timeout_seconds": 90})
+    before = snapshot(daemon, path, lambda value: value["stdout"].strip().isdigit())
+    pid = before["stdout"].strip()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        cancel = pool.submit(request, daemon, "POST", path + "/cancel")
+        daemon.docker("exec", container, "sh", "-ec",
+                      "until test -f /tmp/term-received; do sleep .02; done", timeout=10)
+        daemon.stop(crash=True)
+        try:
+            cancel.result()
+        except ConnectionError:
+            pass
+    daemon.docker("exec", container, "sh", "-ec",
+                  'test -d "/proc/$1"; while test -d "/proc/$1"; do sleep .05; done',
+                  "sh", pid, timeout=10)
+    daemon.start()
+    done = snapshot(daemon, path, lambda v: v["state"] == "completed")
+    assert done["id"] == before["id"] and done["termination_reason"] == "canceled", done
+    assert done["stdout"] == before["stdout"] and done["exit_code"] == 137, done
+    request(daemon, "DELETE", base)
+    return {"execution_id": done["id"], "guest_pid": int(pid), "term_observed": True,
+            "guest_pid_exited_while_daemon_down": True, "termination_reason": done["termination_reason"],
+            "exit_code": done["exit_code"]}
+
+
+def journal_tail(daemon, image, state):
+    limit = 1 << 20
+    source = """
+import sys, time
+from pathlib import Path
+for index in range(384):
+    sys.stdout.write(chr(65 + index % 26) * 16384)
+    sys.stdout.flush()
+    time.sleep(.01)
+print('ready', flush=True)
+while not Path('/tmp/finish-tail').exists():
+    time.sleep(.02)
+print('after-restart', file=sys.stderr, flush=True)
+"""
+    base, container = sandbox(daemon, image)
+    path = start(daemon, base, {"command": ["python3", "-u", "-c", source],
+                                "timeout_ms": 120000, "output_tail": True})
+    before = snapshot(daemon, path, lambda v: v["stdout"].endswith("ready\n"))
+    expected = "".join(chr(65 + i % 26) * 16384 for i in range(384)) + "ready\n"
+    assert before["stdout"] == expected[before["stdout_offset"]:]
+    assert 0 < len(before["stdout"]) <= limit and before["output_truncated"]
+    ready = lambda rows: output(rows, "stdout").endswith("ready\n")
+    prefix = events(daemon, path, until=ready)
+    assert prefix[0]["type"] == "truncated" and prefix[0]["id"] > 1
+    assert output(prefix, "stdout") == before["stdout"]
+    cursor = prefix[-1]["id"]
+    daemon.stop(crash=True)
+    journal = state / (before["sandbox_id"] + "-" + before["id"] + ".events")
+    committed = journal.read_bytes()
+    checkpoint = json.loads(committed.split(b"\n", 1)[0])
+    assert checkpoint["stdout_offset"] > 0 and len(committed) <= 4 * limit
+    bad = b'{"after":0,"stream":"stderr","data":"WA=="}'
+    with journal.open("ab") as f:
+        f.write(bad + b"\n")
+    try:
+        daemon.start()
+    except RuntimeError as err:
+        assert "invalid live event cursor" in str(err), str(err)
+    else:
+        raise AssertionError("daemon accepted an out-of-order committed journal record")
+    assert daemon.owned(before["sandbox_id"]) == [container]
+    with journal.open("r+b") as f:
+        f.truncate(len(committed))
+        f.seek(0, 2)
+        f.write(bad[:12])
+    daemon.start()
+    assert journal.read_bytes() == committed
+    assert events(daemon, path, until=ready) == prefix
+    daemon.docker("exec", container, "touch", "/tmp/finish-tail")
+    suffix = events(daemon, path, after=cursor)
+    assert [r["type"] for r in suffix] == ["stderr", "complete"]
+    assert [r["id"] for r in suffix] == [cursor + 1, cursor + 2]
+    assert output(suffix, "stderr") == "after-restart\n" and suffix[-1]["data"]["exit_code"] == 0
+    done = request(daemon, "GET", path)
+    assert done["stdout"] == expected[done["stdout_offset"]:]
+    assert len(done["stdout"]) + len(done["stderr"]) <= limit and not journal.exists()
+    request(daemon, "DELETE", base)
+    return {"execution_id": done["id"], "producer_bytes": len(expected), "journal_bytes": len(committed),
+            "checkpoint_stdout_offset": checkpoint["stdout_offset"], "before_cursor": cursor,
+            "terminal_cursor": suffix[-1]["id"], "retained_stdout_sha256":
+            hashlib.sha256(done["stdout"].encode()).hexdigest(), "torn_bytes_removed": 12,
+            "committed_cursor_corruption_rejected": True}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server", type=Path, default=Path("bin/execletd"))
+    parser.add_argument("--image", default="python:3.12-alpine")
+    parser.add_argument("--out", type=Path, default=Path("artifacts/recovery/acceptance.json"))
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("assertions must be enabled")
+    with report(args.out) as evidence, tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        daemon = Daemon(args.server, root, state_dir=root / "state")
+        daemon.args.append("-recover-running")
+        image = daemon.image_id(args.image)
+        evidence.update({"image_id": image, "server_sha256": checksum(daemon.server),
+                         "owner": daemon.owner})
+        with daemon.running():
+            caps = request(daemon, "GET", "/v1/capabilities")["capabilities"]
+            assert {"execution.durable-output.v1", "execution.guest-recovery.v1"} <= set(caps)
+            evidence["capabilities"] = caps
+            outage(daemon, image, evidence, root / "state")
+            evidence["journal_tail"] = journal_tail(daemon, image, root / "state")
+            evidence["cancel_during_outage"] = cancel_during_outage(daemon, image)
+            for case in ("timeout", "managed-timeout", "cancel", "missing-container", "missing-guest"):
+                evidence[case] = interrupted(daemon, image, case)
+            daemon.require_empty()
+        evidence["remaining_owned_containers"] = daemon.owned()
+    print(args.out)
+
+
+if __name__ == "__main__":
+    main()

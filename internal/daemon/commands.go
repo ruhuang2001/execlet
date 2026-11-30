@@ -35,6 +35,12 @@ func (h *Handler) capabilities(w http.ResponseWriter, _ *http.Request) {
 	if h.store.volumes != nil {
 		flags = append(flags, VolumeCapability)
 	}
+	if h.store.journal != nil {
+		flags = append(flags, "execution.durable-output.v1")
+	}
+	if h.store.recoverRunning && h.store.jobs != nil {
+		flags = append(flags, "execution.guest-recovery.v1")
+	}
 	if h.store.backgroundCommands() {
 		flags = append(flags, "e2b.background.v1")
 	}
@@ -48,6 +54,9 @@ func (h *Handler) capabilities(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Sandboxes) AttachCommand(sandboxID string, pid int) (CommandAttachment, error) {
+	if err := s.durableReady(); err != nil {
+		return CommandAttachment{}, err
+	}
 	if pid <= 0 {
 		return CommandAttachment{}, errorf(CodeInvalidRequest, "pid must be positive")
 	}

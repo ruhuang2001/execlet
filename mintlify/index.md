@@ -34,8 +34,8 @@ agent (SDK or CLI) ──► execletd ──► Docker Engine
 
 A sandbox owns the container lifecycle. An execution is one command inside
 that sandbox; closing an event stream does not stop it. State is in memory
-by default. Opt-in [recovery](/operations/recovery) preserves eligible idle
-containers and retained records, not live commands.
+by default. Enable a journal to retain output across restarts. Enable guest
+job reattachment to continue eligible commands after a [daemon crash](/operations/recovery).
 
 ## Deployment boundary
 

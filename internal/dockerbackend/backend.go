@@ -355,7 +355,10 @@ func (b *Backend) Exec(ctx context.Context, containerID string, spec daemon.Exec
 	}
 	pidPath := b.nextPidPath()
 	g := b.guest(containerID)
-	if g != nil && spec.TimeoutMS != nil {
+	if spec.RecoveryToken != "" && g == nil {
+		return nil, &daemon.Error{Code: daemon.CodeInvalidState, Message: "durable execution requires the guest agent"}
+	}
+	if g != nil && (spec.TimeoutMS != nil || spec.RecoveryToken != "") {
 		return b.execGuest(ctx, g, spec)
 	}
 	if (g != nil && g.protected) || (g == nil && b.guestMode == "auto") {

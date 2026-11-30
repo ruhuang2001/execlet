@@ -1,6 +1,8 @@
 package protocol
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json/v2"
 	"errors"
@@ -21,35 +23,48 @@ type Identity struct {
 	Home   string
 }
 type Request struct {
-	WaitMS     int64 `json:",omitzero"`
-	OutputTail bool  `json:",omitzero"`
-	ID         string
-	Op         string
-	Path       string
-	After      string
-	Limit      int
-	Command    []string
-	Env        []string
-	Dir        string
-	Stdin      string
-	TimeoutMS  int64
-	Offset     int64
-	ErrOffset  int64
-	Data       []byte
-	Rows, Cols uint16
+	RecoveryToken    string    `json:",omitempty"`
+	Challenge        string    `json:",omitempty"`
+	RecoveryDeadline time.Time `json:",omitzero"`
+	CancelGraceNS    int64     `json:",omitzero"`
+	WaitMS           int64     `json:",omitzero"`
+	OutputTail       bool      `json:",omitzero"`
+	ID               string
+	Op               string
+	Path             string
+	After            string
+	Limit            int
+	Command          []string
+	Env              []string
+	Dir              string
+	Stdin            string
+	TimeoutMS        int64
+	Offset           int64
+	ErrOffset        int64
+	Data             []byte
+	Rows, Cols       uint16
 }
 type Result struct {
-	ErrNext  int64 `json:",omitzero"`
-	Version  int
-	PID      int
-	Done     bool
-	ExitCode int
-	Reason   string
-	Stdout   []byte
-	Stderr   []byte
-	Next     int64
-	Signaled bool
+	Recoverable bool   `json:",omitzero"`
+	Proof       []byte `json:",omitempty"`
+	ErrNext     int64  `json:",omitzero"`
+	Version     int
+	PID         int
+	Done        bool
+	ExitCode    int
+	Reason      string
+	Stdout      []byte
+	Stderr      []byte
+	Next        int64
+	Signaled    bool
 }
+
+func RecoveryProof(token, challenge string) []byte {
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(challenge))
+	return mac.Sum(nil)
+}
+
 type FileEntry struct {
 	Name          string    `json:"name"`
 	Size          int64     `json:"size"`
@@ -95,13 +110,47 @@ func Write(w io.Writer, kind byte, v any) error {
 		return err
 	}
 	if len(data) > MaxFrame {
-		return ErrFrameTooLarge
+		req, ok := v.(Request)
+		if !ok || kind != 'C' || req.Op != "start" || req.RecoveryToken == "" || len(data) > maxStartBytes {
+			return ErrFrameTooLarge
+		}
+		for len(data) > MaxFrame {
+			if err := writeFrame(w, 'B', data[:MaxFrame]); err != nil {
+				return err
+			}
+			data = data[MaxFrame:]
+		}
 	}
+	return writeFrame(w, kind, data)
+}
+
+func writeFrame(w io.Writer, kind byte, data []byte) error {
 	frame := make([]byte, 5, len(data)+5)
 	frame[0] = kind
 	binary.BigEndian.PutUint32(frame[1:], uint32(len(data)))
-	_, err = w.Write(append(frame, data...))
+	_, err := w.Write(append(frame, data...))
 	return err
+}
+
+const maxStartBytes = 16 << 20
+
+func ReadRequest(r io.Reader) (byte, []byte, error) {
+	kind, data, err := Read(r)
+	if err != nil || kind != 'B' {
+		return kind, data, err
+	}
+	for kind == 'B' {
+		var part []byte
+		kind, part, err = Read(r)
+		if err != nil {
+			return 0, nil, err
+		}
+		if len(part) == 0 || len(data)+len(part) > maxStartBytes || (kind != 'B' && kind != 'C') {
+			return 0, nil, errors.New("invalid multipart guest command")
+		}
+		data = append(data, part...)
+	}
+	return kind, data, nil
 }
 func Read(r io.Reader) (byte, []byte, error) {
 	var head [5]byte

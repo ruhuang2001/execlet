@@ -412,6 +412,10 @@ def main():
         start(['-policy', str(bad)], success=False)
         recovery = ['-state-dir', str(state), '-policy', str(policy)]
         start(recovery)
+        status, caps = http('/v1/capabilities')
+        check('state directory enables durable output with conservative execution recovery',
+              status == 200 and 'execution.durable-output.v1' in caps['capabilities']
+              and 'execution.guest-recovery.v1' not in caps['capabilities'])
         status, sandbox = create()
         assert status == 201, sandbox
         sid = sandbox['id']
@@ -444,8 +448,11 @@ def main():
         check('interrupted work unknown not success', unknown['termination_reason'] == 'unknown'
               and unknown['exit_code'] is None and unknown['output_truncated'], unknown)
         check('interrupted sandbox removed without replay', http('/v1/sandboxes/' + active)[1]['state'] == 'killed' and len(owned()) == 1)
-        check('lost cursor explicitly rejected', http('/v1/sandboxes/' + active + '/executions/' + ex['id']
-              + '/events', headers={'Last-Event-ID': '1'})[0] == 409)
+        status, resumed = http('/v1/sandboxes/' + active + '/executions/' + ex['id']
+                               + '/events', headers={'Last-Event-ID': '1'})
+        check('persisted cursor resumes at unknown completion', status == 200
+              and 'event: complete' in resumed and 'event: stdout' not in resumed
+              and unknown['stdout'] == 'started\n', resumed)
         check('independent idle sandbox survives', http('/v1/sandboxes/' + sid)[1]['state'] == 'running')
         stop()
         start(recovery)

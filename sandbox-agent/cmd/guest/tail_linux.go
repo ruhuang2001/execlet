@@ -15,12 +15,15 @@ type tailChunk struct {
 }
 
 type jobTail struct {
-	mu      sync.Mutex
-	chunks  []tailChunk
-	size    int
-	baseOut int64
-	baseErr int64
-	changed chan struct{}
+	mu         sync.Mutex
+	chunks     []tailChunk
+	size       int
+	baseOut    int64
+	baseErr    int64
+	endOut     int64
+	endErr     int64
+	keepPrefix bool
+	changed    chan struct{}
 }
 
 type tailWriter struct {
@@ -33,8 +36,19 @@ func (w tailWriter) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	n := len(p)
+	if w.stderr {
+		t.endErr += int64(n)
+	} else {
+		t.endOut += int64(n)
+	}
 	for len(p) > 0 {
 		part := p[:min(len(p), 32<<10)]
+		if t.keepPrefix {
+			if t.size >= 1<<20 || len(t.chunks) >= 4096 {
+				break
+			}
+			part = part[:min(len(part), 1<<20-t.size)]
+		}
 		t.chunks = append(t.chunks, tailChunk{w.stderr, bytes.Clone(part)})
 		t.size += len(part)
 		p = p[len(part):]
@@ -82,4 +96,14 @@ func (t *jobTail) read(r protocol.Request, result *protocol.Result) {
 			break
 		}
 	}
+	if t.keepPrefix && len(result.Stdout) == 0 && len(result.Stderr) == 0 {
+		result.Next, result.ErrNext = t.endOut, t.endErr
+	}
+}
+
+func (t *jobTail) canResume(r protocol.Request) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return r.OutputTail != t.keepPrefix && r.Offset >= 0 && r.Offset <= t.endOut &&
+		r.ErrOffset >= 0 && r.ErrOffset <= t.endErr
 }

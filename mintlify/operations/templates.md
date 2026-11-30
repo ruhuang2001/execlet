@@ -110,6 +110,15 @@ How the pool behaves:
 Failed provisioning logs a warning and backs off per profile from 2 to 60
 seconds. `execlet_prewarm_ready` reports instances ready for handoff.
 
+On a journaled restart, the daemon reconciles each delivered sandbox against its
+durable record and removes unclaimed owner-labelled containers before it starts
+filling the pool. On graceful shutdown, the daemon lets a pending standby create
+settle, then retries removal of unassigned standby containers for up to 5
+seconds. If Docker still cannot confirm cleanup, the daemon logs
+`prewarm cleanup deferred to recovery` with the owner and the remaining count.
+The next startup reclaims those orphan containers for the same owner on that
+engine.
+
 <Note>
 Changing a template's digest switches new requests to the new digest; the pool
 then removes excess standbys of the old one. Deleting an alias leaves its pool

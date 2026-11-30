@@ -82,7 +82,7 @@ def trial(work, binary, image, mode, row):
 
         if mode == "early_disconnect":
             until(inspect_seen)
-            time.sleep(3.25)  # Allow the two-second retry backoff and the next pool tick.
+            time.sleep(3.25)
             with proxy.lock:
                 creates = sum(r.startswith("POST ") and "/containers/create?" in r for r in proxy.requests[offset:])
             assert creates == 1 and d.owned() == [live], (creates, d.owned())

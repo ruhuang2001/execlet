@@ -293,13 +293,10 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 	sb.mu.Lock()
 	sb.container = containerID
 	if err != nil || sb.state != StatePending {
-		s.killLocked(sb, KillRequested)
-		if len(opts.mounts) > 0 {
-			if persistErr := s.saveSandboxLocked(sb); persistErr != nil {
-				sb.state, sb.killReason = StatePending, nil
-				sb.mu.Unlock()
-				return Sandbox{}, persistErr
-			}
+		if persistErr := s.killLocked(sb, KillRequested); persistErr != nil && len(opts.mounts) > 0 {
+			sb.state, sb.killReason = StatePending, nil
+			sb.mu.Unlock()
+			return Sandbox{}, persistErr
 		}
 		var cleanupErr error
 		if containerID != "" {
@@ -648,13 +645,12 @@ func (s *Sandboxes) removalPending(containerID string) bool {
 	return ok
 }
 
-func (s *Sandboxes) killLocked(sb *sandbox, reason KillReason) {
+func (s *Sandboxes) retireLocked(sb *sandbox, reason KillReason) error {
 	if sb.state == StateKilled {
-		return
+		return s.saveSandboxLocked(sb)
 	}
 	sb.state = StateKilled
-	r := reason
-	sb.killReason = &r
+	sb.killReason = new(reason)
 	sb.expiresAt = nil
 	sb.dirty = true
 	s.retryMu.Lock()
@@ -662,30 +658,28 @@ func (s *Sandboxes) killLocked(sb *sandbox, reason KillReason) {
 		s.reservationLive[sb.id] = false
 	}
 	s.retryMu.Unlock()
+	return s.saveSandboxLocked(sb)
+}
 
+func (s *Sandboxes) killLocked(sb *sandbox, reason KillReason) error {
+	persistErr := s.retireLocked(sb, reason)
 	for id, ex := range sb.running {
-		switch reason {
+		switch *sb.killReason {
 		case KillRequested:
 			ex.setIntent(ReasonCanceled)
 		case KillTimeout, KillIdleTimeout:
 			ex.setIntent(ReasonTimeout)
 		case KillEvicted:
-			outcome := ExecOutcome{Reason: ReasonEvicted, ExitCode: -1, SandboxLost: true}
-			ex.mu.Lock()
-			if ex.intent != nil {
-				outcome.Reason = ex.intent.reason
-			}
-			ex.mu.Unlock()
-			ex.finish(s.now(), -1, outcome)
+			ex.finish(s.now(), -1, ExecOutcome{Reason: ReasonEvicted, SandboxLost: true})
 			delete(sb.running, id)
 		}
 	}
 	sb.pruneExecutionsLocked()
+	return persistErr
 }
 
 func (s *Sandboxes) terminateLocked(ctx context.Context, sb *sandbox, reason KillReason) error {
-	s.killLocked(sb, reason)
-	persistErr := s.saveSandboxLocked(sb)
+	persistErr := s.killLocked(sb, reason)
 	if sb.container == "" {
 		return persistErr
 	}
@@ -703,7 +697,7 @@ func (s *Sandboxes) Shutdown(ctx context.Context) {
 	sem := make(chan struct{}, shutdownWorkers)
 	for _, sb := range s.sandboxesInCreationOrder() {
 		sb.mu.Lock()
-		s.killLocked(sb, KillRequested)
+		_ = s.killLocked(sb, KillRequested)
 		container := sb.container
 		sb.mu.Unlock()
 		if container == "" {
@@ -741,9 +735,9 @@ func (s *Sandboxes) lookup(id string) (*sandbox, error) {
 
 func (s *Sandboxes) backendFailure(_ context.Context, sb *sandbox, err error) error {
 	if errors.Is(err, ErrNotFound) {
-		s.killLocked(sb, KillEvicted)
+		saveErr := s.killLocked(sb, KillEvicted)
 		s.confirmRemoval(sb.id, sb.container)
-		if saveErr := s.saveSandboxLocked(sb); saveErr != nil {
+		if saveErr != nil {
 			return saveErr
 		}
 		return errorf(CodeInvalidState, "sandbox %s was evicted", sb.id)

@@ -256,6 +256,19 @@ func (l *eventLog) appendLocked(ev Event) {
 	l.notifyLocked()
 }
 
+func (l *eventLog) completedEvents() []Event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.complete || l.failure != nil || len(l.events) == 0 {
+		return nil
+	}
+	last := l.events[len(l.events)-1]
+	if last.Type != EventComplete || last.Execution == nil {
+		return nil
+	}
+	return l.events
+}
+
 func (l *eventLog) eventsAfterLocked(after uint64) ([]Event, bool) {
 	i := len(l.events)
 	if i > 0 && after < l.nextID {

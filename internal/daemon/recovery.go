@@ -263,11 +263,13 @@ func (s *Sandboxes) bindExecutionJournal(sb *sandbox, ex *execution) {
 }
 
 func (s *Sandboxes) bindExecutionPersistence(sb *sandbox, ex *execution) {
-	ex.persist = func(snapshot Execution, events []Event) error { return s.saveExecution(ex, snapshot, events) }
+	ex.persist = func(snapshot Execution, events []Event) error {
+		return s.saveExecution(ex, snapshot, events, ex.recoveryToken)
+	}
 	ex.forget = func() error { return s.forgetExecution(sb, ex) }
 }
 
-func (s *Sandboxes) saveExecution(ex *execution, snapshot Execution, events []Event) error {
+func (s *Sandboxes) saveExecution(ex *execution, snapshot Execution, events []Event, recoveryToken string) error {
 	if s.journal == nil {
 		return nil
 	}
@@ -277,7 +279,7 @@ func (s *Sandboxes) saveExecution(ex *execution, snapshot Execution, events []Ev
 			return err
 		}
 	}
-	err := s.journal.write(ex.sandboxID+"-"+ex.id+".json", storedExecution{Version: 2, Execution: snapshot, RecoveryToken: ex.recoveryToken, Key: ex.key, EnvDigest: ex.envDigest, EnvCount: ex.envCount, StdinDigest: ex.stdinDigest, TimeoutMS: ex.timeoutMS, Events: events, OutputLost: ex.outputLost, OutputTail: ex.log.keepTail})
+	err := s.journal.write(ex.sandboxID+"-"+ex.id+".json", storedExecution{Version: 2, Execution: snapshot, RecoveryToken: recoveryToken, Key: ex.key, EnvDigest: ex.envDigest, EnvCount: ex.envCount, StdinDigest: ex.stdinDigest, TimeoutMS: ex.timeoutMS, Events: events, OutputLost: ex.outputLost, OutputTail: ex.log.keepTail})
 	if err == nil && snapshot.State == ExecCompleted {
 		s.journal.remove(ex.sandboxID + "-" + ex.id + ".events")
 	}
@@ -476,6 +478,13 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 				unsafe = sb.state == StatePaused || adopter.Adopt(ctx, sb.container, spec) != nil
 			}
 		}
+		if !unsafe {
+			safe, err := s.reconcileCompletedJobs(ctx, sb)
+			if err != nil {
+				return err
+			}
+			unsafe = !safe
+		}
 		if !unsafe && len(sb.running) != 0 {
 			attached, err := s.reattachRunning(ctx, sb)
 			if err != nil {
@@ -511,19 +520,14 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 				}
 				s.volumes.release(sb.id)
 			}
-		} else {
-			s.reservationLive[sb.id] = true
-		}
-		retryAcknowledgements := !unsafe && s.jobs != nil && sb.state == StateRunning
-		for _, ex := range sb.executions {
-			if unsafe && ex.state == ExecRunning {
+			for _, ex := range sb.running {
 				delete(sb.running, ex.id)
 				ex.recoveryToken = ""
 				ex.log.markLost()
 				ex.finish(s.now(), -1, ExecOutcome{Reason: ReasonUnknown})
-			} else if retryAcknowledgements && ex.state == ExecCompleted && ex.recoveryToken != "" {
-				retryAcknowledgements = s.acknowledgeJob(ctx, sb, ex) == nil
 			}
+		} else {
+			s.reservationLive[sb.id] = true
 		}
 		delete(ownedSet, sb.container)
 		s.byID[sb.id] = sb
@@ -578,9 +582,10 @@ func (s *Sandboxes) DrainPersistent(ctx context.Context) {
 				active = append(active, ex)
 			}
 			if len(active) > 0 {
-				s.killLocked(sb, KillRequested)
+				_ = s.killLocked(sb, KillRequested)
+			} else {
+				_ = s.saveSandboxLocked(sb)
 			}
-			_ = s.saveSandboxLocked(sb)
 			container := sb.container
 			sb.mu.Unlock()
 			if len(active) > 0 && container != "" {

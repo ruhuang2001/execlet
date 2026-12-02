@@ -479,18 +479,19 @@ func (s *Sandboxes) run(ctx context.Context, sb *sandbox, ex *execution) {
 	if errors.Is(waitErr, ErrGuestLost) && sb.state != StateKilled && !outcome.SandboxLost {
 		exitCode = -1
 		outcome = ExecOutcome{Reason: ReasonUnknown, SandboxLost: true}
-		ex.log.mu.Lock()
-		if !ex.log.truncated {
-			ex.log.truncateLocked()
-		}
-		ex.log.mu.Unlock()
+		ex.log.markLost()
+	}
+	if outcome.SandboxLost {
+		_ = s.retireLocked(sb, KillEvicted)
 	}
 	if ex.finish(now, exitCode, outcome) {
 		delete(sb.running, ex.id)
 		sb.lastActivity = now
-		_ = s.saveSandboxLocked(sb)
-		if ex.recoveryToken != "" && s.durableReady() == nil && !outcome.SandboxLost {
-			_ = s.acknowledgeJob(ctx, sb, ex)
+		if !outcome.SandboxLost {
+			_ = s.saveSandboxLocked(sb)
+			if ex.recoveryToken != "" {
+				_ = s.acknowledgeJob(ctx, sb, ex)
+			}
 		}
 	}
 	if outcome.SandboxLost {

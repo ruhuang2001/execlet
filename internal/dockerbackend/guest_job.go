@@ -118,7 +118,7 @@ func (b *Backend) ForgetExecution(ctx context.Context, containerID, executionID,
 		return nil
 	}
 	if err == nil && !result.Done {
-		return &daemon.Error{Code: daemon.CodeInvalidState, Message: "guest execution is still running"}
+		return daemon.ErrGuestJobRunning
 	}
 	return err
 }

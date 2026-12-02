@@ -89,7 +89,7 @@ func (s *Sandboxes) reapOne(ctx context.Context, sb *sandbox, now time.Time) {
 		cancel()
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
-				s.killLocked(sb, KillEvicted)
+				_ = s.killLocked(sb, KillEvicted)
 				s.confirmRemoval(sb.id, sb.container)
 				return
 			}

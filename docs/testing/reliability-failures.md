@@ -15,6 +15,8 @@ Verify that a matching name with a different owner, a different sandbox ID or a 
 - A native start must persist its intent before asking the backend to run it. A managed start must also persist the verified guest PID before returning it. A fresh client reconnecting after a crash must observe the same execution under that PID.
 - Reopen an older journal and exercise conservative recovery. A cursor into an unrecorded stream must fail explicitly. A partial final journal write must leave earlier acknowledged events readable, and a corrupt committed record must prevent adoption.
 - If the guest rejects a completion acknowledgement, retain the terminal outcome and its retry token. A full history of pending acknowledgements must still serve existing idempotency keys and pause new starts until an acknowledgement succeeds.
+- In daemon tests, take the journal directory offline after two jobs have produced output. Complete them and prune under a combined output budget. Restore the directory and reopen it: the original keys must still return both real exit codes without another start.
+- At the commit of each affected job outcome, the on-disk sandbox must already be killed. In Docker, reopen a fixture from the old write order with its original process still alive: a different key must get `409 invalid_state`, not another slot. The daemon control case drops a cleanup reply for a known exit and must still admit a different key.
 - Verify cleanup against Docker's owner label and save the results as a JSON report.
 
 ## Runtime: real Docker behind a private fault proxy

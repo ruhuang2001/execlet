@@ -38,6 +38,11 @@ Before accepting traffic:
 3. **Reconcile interrupted executions.** With `-recover-running`, verify the job in the guest and resume at its journaled byte offsets. A job that finished during the outage can supply its exit code. If a job cannot be identified, retire its sandbox and record `unknown`, a null exit code, and incomplete output.
 4. **Remove owned orphans and unsafe containers.** If a safe state cannot be established, admission is refused.
 
+If an older journal marked a still-running guest job as completed, recovery
+retires its sandbox. The same applies to a managed guest job with no exit
+code and no token to verify it stopped. A missing cleanup reply for a job
+with a recorded exit code does not by itself prevent sandbox reuse.
+
 <Note>
 Supply both options before starting the job and again after the crash.
 Reattachment requires the same live guest agent and container, with every
@@ -77,7 +82,8 @@ state-format migration are unsupported.
 
 A journal write failure makes `/readyz` return 503 and blocks new sandboxes
 and executions. If a terminal result cannot be persisted, the result is
-reported as `unknown`, not successful completion.
+reported as `unknown`. History pruning cannot delete the guest's copy until
+the daemon has committed that execution's completion event.
 
 ```text
 1. Repair storage.

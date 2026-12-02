@@ -68,3 +68,5 @@ func backendError(err error) error {
 }
 
 var ErrGuestLost = errors.New("guest agent lost")
+
+var ErrGuestJobRunning = errorf(CodeInvalidState, "guest execution is still running")

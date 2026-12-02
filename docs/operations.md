@@ -246,10 +246,18 @@ the daemon lacks continuous OOM attribution across the outage. If the guest
 cannot acknowledge cleanup and its execution history is full, new starts
 return 503. A retry with an existing idempotency key still reads that execution.
 
+Losing contact with a job does not free an execution slot: the daemon records
+the sandbox as killed before it records the lost job as completed. When an
+older journal says a job completed but the guest says it is still running,
+recovery retires the sandbox. It also retires a sandbox if a managed guest
+job has neither an exit code nor a token to confirm it stopped. A lost
+cleanup reply alone does not retire a sandbox whose job has a recorded exit code.
+
 A journal write failure closes `/readyz` and new sandbox/execution admission
-and never acknowledges an unpersisted successful completion. Repair storage,
-then restart with the same owner/directory; do not clear the journal to force
-readiness. Inspect unknown outcomes before deciding whether business work can
+and never acknowledges an unpersisted completion, even under history or
+output retention pressure. Repair storage, then restart with the same owner
+and directory; do not clear the journal to force readiness.
+Inspect unknown outcomes before deciding whether business work can
 be retried. Keep consistent backups while the daemon is stopped; rolling back
 binaries is not a state-format rollback.
 

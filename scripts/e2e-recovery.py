@@ -43,14 +43,15 @@ sys.exit(17)
 """
 
 
-def request(daemon, method, path, body=None):
+def request(daemon, method, path, body=None, *, expected=None):
     conn = HTTPConnection("127.0.0.1", daemon.port, timeout=12)
     try:
         conn.request(method, path, None if body is None else json.dumps(body), {
             "Authorization": "Bearer " + daemon.api_key, "Content-Type": "application/json"})
         response = conn.getresponse()
         data = response.read()
-        assert 200 <= response.status < 300, (method, path, response.status, data)
+        ok = 200 <= response.status < 300 if expected is None else response.status == expected
+        assert ok, (method, path, response.status, data)
         return json.loads(data) if data else None
     finally:
         conn.close()
@@ -97,6 +98,37 @@ def sandbox(daemon, image):
     result = request(daemon, "POST", "/v1/sandboxes", {"image": image, "network": "none"})
     container, = daemon.owned(result["id"])
     return "/v1/sandboxes/" + result["id"], container
+
+
+def legacy_lost_slot(daemon, image, state, *, recoverable):
+    base, container = sandbox(daemon, image)
+    assert request(daemon, "GET", base)["max_concurrent_executions"] == 1
+    payload = {"command": ["sh", "-c", "echo $$ > /tmp/slot-pid; exec sleep 120"], "idempotency_key": "old-key"}
+    if not recoverable:
+        payload["timeout_ms"] = 120000
+    path = start(daemon, base, payload)
+    daemon.stop(crash=True)
+    pid = daemon.docker("exec", container, "sh", "-ec",
+                        'until test -s /tmp/slot-pid; do sleep .02; done; '
+                        'read pid < /tmp/slot-pid; test -d "/proc/$pid"; echo "$pid"')
+    record = state / (base.rsplit("/", 1)[-1] + "-" + path.rsplit("/", 1)[-1] + ".json")
+    saved = json.loads(record.read_bytes())
+    terminal = saved["execution"]
+    assert bool(saved.get("recovery_token")) == recoverable and terminal["state"] == "running" and pid.isdigit()
+    terminal.update(state="completed", termination_reason="unknown", finished_at=terminal["started_at"],
+                    output_truncated=True, exit_code=None)
+    saved["events"] = [{"ID": 1, "Type": "truncated", "LimitBytes": 1 << 20},
+                       {"ID": 2, "Type": "complete", "Execution": terminal}]
+    record.write_text(json.dumps(saved))
+    record.with_suffix(".events").unlink()
+    daemon.start()
+    reply = request(daemon, "POST", base + "/executions", {"command": ["true"], "idempotency_key": "new-key"},
+                    expected=409)
+    assert reply["code"] == "invalid_state", reply
+    assert request(daemon, "GET", base)["state"] == "killed" and not daemon.owned(terminal["sandbox_id"])
+    after = request(daemon, "GET", path)
+    assert after["id"] == terminal["id"] and after["termination_reason"] == "unknown" and after["exit_code"] is None
+    return {"execution_id": after["id"], "live_guest_pid_before_restart": int(pid), "new_key_status": 409}
 
 
 def start(daemon, base, payload):
@@ -334,14 +366,18 @@ def main():
     with report(args.out) as evidence, tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         daemon = Daemon(args.server, root, state_dir=root / "state")
-        daemon.args.append("-recover-running")
         image = daemon.image_id(args.image)
         evidence.update({"image_id": image, "server_sha256": checksum(daemon.server),
                          "owner": daemon.owner})
         with daemon.running():
+            evidence["legacy_managed_slot"] = legacy_lost_slot(daemon, image, root / "state", recoverable=False)
+            daemon.stop()
+            daemon.args.append("-recover-running")
+            daemon.start()
             caps = request(daemon, "GET", "/v1/capabilities")["capabilities"]
             assert {"execution.durable-output.v1", "execution.guest-recovery.v1"} <= set(caps)
             evidence["capabilities"] = caps
+            evidence["legacy_lost_slot"] = legacy_lost_slot(daemon, image, root / "state", recoverable=True)
             outage(daemon, image, evidence, root / "state")
             evidence["journal_tail"] = journal_tail(daemon, image, root / "state")
             evidence["cancel_during_outage"] = cancel_during_outage(daemon, image)

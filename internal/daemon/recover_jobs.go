@@ -36,9 +36,47 @@ func (s *Sandboxes) reattachRunning(ctx context.Context, sb *sandbox) (bool, err
 	return true, nil
 }
 
+func (s *Sandboxes) reconcileCompletedJobs(ctx context.Context, sb *sandbox) (bool, error) {
+	cleanup, cancel := backendCtx(ctx)
+	defer cancel()
+	for _, ex := range sb.executions {
+		if ex.state != ExecCompleted {
+			continue
+		}
+		if ex.recoveryToken == "" || sb.state != StateRunning || s.jobs == nil {
+			managedGuest := sb.agentMode == "guest" && ex.timeoutMS != nil
+			if ex.exitCode == nil && (ex.recoveryToken != "" || managedGuest) {
+				return false, nil
+			}
+			continue
+		}
+		probe := cleanup
+		if ex.exitCode == nil {
+			probe = ctx
+		} else if cleanup.Err() != nil {
+			continue
+		}
+		err := s.acknowledgeJob(probe, sb, ex)
+		if errors.Is(err, ErrGuestJobRunning) {
+			return false, nil
+		}
+		if err != nil && ex.exitCode == nil {
+			return false, fmt.Errorf("cannot confirm execution %s stopped: %w", ex.id, err)
+		}
+	}
+	return true, nil
+}
+
 func (s *Sandboxes) acknowledgeJob(ctx context.Context, sb *sandbox, ex *execution) error {
-	if s.jobs == nil {
+	if err := s.durableReady(); err != nil {
+		return err
+	}
+	if s.jobs == nil || s.journal == nil {
 		return errorf(CodeUnavailable, "guest completion acknowledgement unavailable")
+	}
+	events := ex.log.completedEvents()
+	if len(events) == 0 {
+		return errorf(CodeUnavailable, "no committed execution outcome to acknowledge")
 	}
 	call, cancel := backendCtx(ctx)
 	defer cancel()
@@ -46,13 +84,10 @@ func (s *Sandboxes) acknowledgeJob(ctx context.Context, sb *sandbox, ex *executi
 		contextLogger(ctx).WarnContext(ctx, "guest completion acknowledgement deferred", "execution_id", ex.id)
 		return err
 	}
-	ex.log.mu.Lock()
-	defer ex.log.mu.Unlock()
-	ex.recoveryToken = ""
-	terminal := ex.log.events[len(ex.log.events)-1].Execution
-	if err := s.saveExecution(ex, *terminal, ex.log.events); err != nil {
+	if err := s.saveExecution(ex, *events[len(events)-1].Execution, events, ""); err != nil {
 		contextLogger(ctx).WarnContext(ctx, "cannot persist guest acknowledgement", "execution_id", ex.id)
 		return err
 	}
+	ex.recoveryToken = ""
 	return nil
 }

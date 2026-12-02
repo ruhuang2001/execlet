@@ -19,3 +19,4 @@ __pycache__/
 /sandbox-ts/dist/
 /sandbox-ts/*.tgz
 /internal/dockerbackend/guestbin/guest-linux-*
+.amp/portals/*

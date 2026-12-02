@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GO_VERSION="1.27.4"
+GOLANGCI_LINT_VERSION="2.15.0"
+
+case "$(uname -m)" in
+  x86_64) ARCH="amd64" ;;
+  aarch64|arm64) ARCH="arm64" ;;
+  *)
+    echo "Unsupported architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
+case "$ARCH" in
+  amd64)
+    GO_SHA256="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+    GOLANGCI_LINT_SHA256="9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea"
+    ;;
+  arm64)
+    GO_SHA256="3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92"
+    GOLANGCI_LINT_SHA256="b4d8f17068b35ee6060cc2f69a16fb48740d706fbba81661c318649c114a6998"
+    ;;
+esac
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+run_step() {
+  local label="$1"
+  shift
+  local start="$SECONDS"
+  printf '[setup] %s...\n' "$label"
+  "$@"
+  printf '[setup] %s done (%ds)\n' "$label" "$((SECONDS - start))"
+}
+
+ensure_profile_path() {
+  local marker="# execlet-go-path"
+  local file
+  for file in "$HOME/.bash_profile" "$HOME/.profile" "$HOME/.bashrc"; do
+    touch "$file"
+    if ! grep -Fqx "$marker" "$file"; then
+      cat >> "$file" <<'EOF'
+
+# execlet-go-path
+case ":$PATH:" in
+  *":/usr/local/go/bin:"*) ;;
+  *) export PATH="/usr/local/go/bin:$PATH" ;;
+esac
+case ":$PATH:" in
+  *":$HOME/go/bin:"*) ;;
+  *) export PATH="$HOME/go/bin:$PATH" ;;
+esac
+EOF
+    fi
+  done
+
+  if [ ! -f /etc/profile.d/execlet-go.sh ] || ! grep -Fqx "$marker" /etc/profile.d/execlet-go.sh; then
+    sudo tee /etc/profile.d/execlet-go.sh >/dev/null <<'EOF'
+# execlet-go-path
+case ":$PATH:" in
+  *":/usr/local/go/bin:"*) ;;
+  *) export PATH="/usr/local/go/bin:$PATH" ;;
+esac
+case ":$PATH:" in
+  *":$HOME/go/bin:"*) ;;
+  *) export PATH="$HOME/go/bin:$PATH" ;;
+esac
+EOF
+    sudo chmod 0644 /etc/profile.d/execlet-go.sh
+  fi
+}
+
+install_go() {
+  if [ -x /usr/local/go/bin/go ] && /usr/local/go/bin/go version | grep -Fq "go${GO_VERSION} "; then
+    printf '[setup] Go %s already installed\n' "$GO_VERSION"
+  else
+    local tarball="go${GO_VERSION}.linux-${ARCH}.tar.gz"
+    local archive="$TMP_DIR/$tarball"
+    curl -fsSL --compressed --retry 3 "https://go.dev/dl/${tarball}" -o "$archive"
+    printf '%s  %s\n' "$GO_SHA256" "$archive" | sha256sum -c --quiet -
+    sudo rm -rf /usr/local/go
+    sudo tar -C /usr/local -xzf "$archive"
+  fi
+
+  sudo ln -sfn /usr/local/go/bin/go /usr/local/bin/go
+  sudo ln -sfn /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+  ensure_profile_path
+  export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"
+}
+
+install_golangci_lint() {
+  if [ -x /usr/local/bin/golangci-lint ] && /usr/local/bin/golangci-lint --version | grep -Fq "version ${GOLANGCI_LINT_VERSION} "; then
+    printf '[setup] golangci-lint %s already installed\n' "$GOLANGCI_LINT_VERSION"
+    return
+  fi
+
+  local stem="golangci-lint-${GOLANGCI_LINT_VERSION}-linux-${ARCH}"
+  local archive="$TMP_DIR/${stem}.tar.gz"
+  curl -fsSL --compressed --retry 3 \
+    "https://github.com/golangci/golangci-lint/releases/download/v${GOLANGCI_LINT_VERSION}/${stem}.tar.gz" \
+    -o "$archive"
+  printf '%s  %s\n' "$GOLANGCI_LINT_SHA256" "$archive" | sha256sum -c --quiet -
+  tar -C "$TMP_DIR" -xzf "$archive" "${stem}/golangci-lint"
+  sudo install -m 0755 "$TMP_DIR/${stem}/golangci-lint" /usr/local/bin/golangci-lint
+}
+
+prepare_go() {
+  (cd "$REPO_ROOT" && go mod download)
+  (cd "$REPO_ROOT/sandbox-agent" && go mod download)
+  (cd "$REPO_ROOT" && make agent)
+}
+
+prepare_typescript() {
+  local ts_dir="$REPO_ROOT/sandbox-ts"
+  local stamp="$ts_dir/node_modules/.execlet-lock.sha256"
+  local want_sha
+  want_sha="$(sha256sum "$ts_dir/package-lock.json" | awk '{print $1}')"
+
+  if [ -d "$ts_dir/node_modules" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want_sha" ]; then
+    printf '[setup] sandbox-ts node_modules already up to date\n'
+  else
+    npm --prefix "$ts_dir" ci --no-audit --no-fund
+    printf '%s\n' "$want_sha" > "$stamp"
+  fi
+
+  if [ ! -f "$ts_dir/dist/index.js" ] || [ -n "$(find "$ts_dir/src" "$ts_dir/tsconfig.json" "$ts_dir/package.json" -newer "$ts_dir/dist/index.js" -print -quit 2>/dev/null)" ]; then
+    npm --prefix "$ts_dir" run build
+  else
+    printf '[setup] sandbox-ts dist already up to date\n'
+  fi
+}
+
+prepare_python_tools() {
+  (cd "$REPO_ROOT" && make comment-lint-env)
+  if command -v uv >/dev/null 2>&1; then
+    local wheel_stamp="$HOME/.cache/execlet-python-build.stamp"
+    if [ ! -f "$wheel_stamp" ] || [ "$REPO_ROOT/sandbox-python/pyproject.toml" -nt "$wheel_stamp" ]; then
+      uv build --python "$(command -v python3)" --wheel --out-dir "$TMP_DIR/python-dist" "$REPO_ROOT/sandbox-python"
+      mkdir -p "$(dirname "$wheel_stamp")"
+      touch "$wheel_stamp"
+    else
+      printf '[setup] Python SDK build cache already warm\n'
+    fi
+  fi
+}
+
+TOTAL_START="$SECONDS"
+run_step "Install Go ${GO_VERSION}" install_go
+run_step "Install golangci-lint ${GOLANGCI_LINT_VERSION}" install_golangci_lint
+run_step "Download Go modules and build guest agents" prepare_go
+run_step "Install and build TypeScript SDK" prepare_typescript
+run_step "Prepare Python lint and build environments" prepare_python_tools
+printf '[setup] All setup steps finished in %ds\n' "$((SECONDS - TOTAL_START))"

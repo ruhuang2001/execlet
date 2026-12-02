@@ -355,6 +355,73 @@ print('after-restart', file=sys.stderr, flush=True)
             "committed_cursor_corruption_rejected": True}
 
 
+def offline_tail(daemon, image):
+    source = """
+import sys, time
+from pathlib import Path
+print('before-outage', flush=True)
+for phase, blocks in (('small', 0), ('stdout', 512), ('stderr', 384), ('finish', 0)):
+    while not Path('/tmp/go-' + phase).exists():
+        time.sleep(.025)
+    if phase == 'small':
+        sys.stderr.write('s' * 4096)
+    elif blocks:
+        data = ''.join(chr(65 + i % 26) * 4096 for i in range(blocks))
+        getattr(sys, phase).write(data[:-1] + '!')
+    Path('/tmp/done-' + phase).touch()
+sys.exit(17)
+"""
+    base, container = sandbox(daemon, image)
+    path = start(daemon, base, {"command": ["python3", "-u", "-c", source], "output_tail": True})
+
+    def offline(phase):
+        daemon.stop(crash=True)
+        daemon.docker("exec", container, "sh", "-ec",
+                      'touch "/tmp/go-$1"; until test -f "/tmp/done-$1"; do sleep .025; done', "sh", phase)
+        daemon.start()
+
+    before = events(daemon, path, until=lambda rows: output(rows, "stdout").endswith("\n"))
+    prefix = "before-outage\n"
+    assert output(before, "stdout") == prefix
+    offline("small")
+    small = events(daemon, path, after=before[-1]["id"], until=lambda rows: len(output(rows, "stderr")) >= 4096)
+    assert all(r["type"] == "stderr" for r in small) and output(small, "stderr") == "s" * 4096
+    assert small[0]["id"] == before[-1]["id"] + 1 and not request(daemon, "GET", path)["output_truncated"]
+    last_read = small[-1]["id"]
+    totals = {"stdout": len(prefix), "stderr": 4096}
+    windows = {}
+    for stream, other, blocks in (("stdout", "stderr", 512), ("stderr", "stdout", 384)):
+        cursor = last_read
+        offline(stream)
+        recovered = events(daemon, path, after=cursor, until=lambda rows:
+                           rows[-1]["type"] == stream and rows[-1]["data"]["data"].endswith("!"))
+        marker = recovered[0]
+        assert (marker["type"], marker["id"]) == ("truncated", cursor + 1), (cursor, marker["type"], marker["id"])
+        assert all(r["type"] == stream and r["id"] == cursor + i for i, r in enumerate(recovered[1:], 2))
+        live = request(daemon, "GET", path)
+        tail = output(recovered, stream)
+        expected = "".join(chr(65 + i % 26) * 4096 for i in range(blocks))[:-1] + "!"
+        totals[stream] += len(expected)
+        assert (1 << 20) - (32 << 10) < len(tail) <= 1 << 20 and tail == live[stream] == expected[-len(tail):]
+        assert live[stream + "_offset"] == totals[stream] - len(tail)
+        assert live["output_truncated"] and live[other] == "" and live[other + "_offset"] == totals[other]
+        windows[stream] = {"before_cursor": cursor, "gap_id": marker["id"], "offline_bytes": len(expected),
+                           "retained_bytes": len(tail), "retained_sha256": hashlib.sha256(tail.encode()).hexdigest()}
+        last_read = recovered[-1]["id"]
+
+    offline("finish")
+    done = snapshot(daemon, path, lambda value: value["state"] == "completed")
+    full = events(daemon, path)
+    assert full[:-1] == recovered and full[-1]["type"] == "complete" and full[-1]["data"] == done
+    assert done["id"] == path.rsplit("/", 1)[-1] and done["exit_code"] == 17 and done["termination_reason"] == "exited"
+    assert done["stderr"] == tail and done["stdout"] == "" and done["output_truncated"]
+    daemon.stop(crash=True)
+    daemon.start()
+    assert events(daemon, path, after=cursor) == full and events(daemon, path, after=marker["id"]) == full[1:]
+    request(daemon, "DELETE", base)
+    return {"execution_id": done["id"], "no_gap_bytes": 4096, "windows": windows, "exit_code": done["exit_code"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", type=Path, default=Path("bin/execletd"))
@@ -380,6 +447,7 @@ def main():
             evidence["legacy_lost_slot"] = legacy_lost_slot(daemon, image, root / "state", recoverable=True)
             outage(daemon, image, evidence, root / "state")
             evidence["journal_tail"] = journal_tail(daemon, image, root / "state")
+            evidence["offline_tail"] = offline_tail(daemon, image)
             evidence["cancel_during_outage"] = cancel_during_outage(daemon, image)
             for case in ("timeout", "managed-timeout", "cancel", "missing-container", "missing-guest"):
                 evidence[case] = interrupted(daemon, image, case, root / "state")

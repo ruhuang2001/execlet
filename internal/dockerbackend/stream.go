@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"io"
 	"sync"
+
+	"github.com/ruhuang2001/execlet/internal/daemon"
 )
 
 const bufferCap = 1 << 20
@@ -14,21 +16,16 @@ type bufferedStream struct {
 	buf     bytes.Buffer
 	closed  bool
 	waiting bool
-	gap     *outputGap
+	gap     *daemon.OutputGap
 }
 
-type outputGap int64
-
-func (g outputGap) Error() string       { return "guest output gap" }
-func (g outputGap) ResumeOffset() int64 { return int64(g) }
-
-func (b *bufferedStream) resumeAt(offset int64) {
+func (b *bufferedStream) resumeAt(gap *daemon.OutputGap) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for b.buf.Len() > 0 || b.gap != nil {
 		b.cond.Wait()
 	}
-	b.gap = new(outputGap(offset))
+	b.gap = gap
 	b.cond.Broadcast()
 }
 

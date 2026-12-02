@@ -143,7 +143,7 @@ func (l *eventLog) markPrefixLocked(first int) {
 	l.stderr.Reset()
 }
 
-func (l *eventLog) resumeOutput(kind EventType, offset int64) {
+func (l *eventLog) resumeOutput(gap *OutputGap) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.complete || l.failure != nil {
@@ -155,27 +155,15 @@ func (l *eventLog) resumeOutput(kind EventType, offset int64) {
 		}
 		return
 	}
-	if !l.recordLocked(outputChange{Stream: kind, ResumeOffset: &offset}) {
+	if l.stdoutOffset == gap.StdoutOffset && l.stderrOffset == gap.StderrOffset {
 		return
 	}
-	l.resumeTailLocked(kind, offset)
-}
-
-func (l *eventLog) resumeTailLocked(kind EventType, offset int64) {
-	if l.outputEvents > 0 {
-		for i := range l.events {
-			l.dropOutputLocked(i)
-		}
-		l.markPrefixLocked(len(l.events))
-	} else if !l.truncated {
-		l.appendLocked(Event{Type: EventTruncated, LimitBytes: MaxOutputBytes})
-		l.truncated = true
+	marker := Event{ID: l.nextID + 1, Type: EventTruncated, LimitBytes: MaxOutputBytes}
+	cp := eventCheckpoint{Events: []Event{marker}, StdoutOffset: gap.StdoutOffset, StderrOffset: gap.StderrOffset, Truncated: true}
+	if l.journal != nil && !l.persistedLocked(l.journal.checkpoint(cp)) {
+		return
 	}
-	if kind == EventStdout {
-		l.stdoutOffset = offset
-	} else {
-		l.stderrOffset = offset
-	}
+	l.restoreEvents(cp.Events, cp.StdoutOffset, cp.StderrOffset, cp.Truncated)
 	l.notifyLocked()
 }
 

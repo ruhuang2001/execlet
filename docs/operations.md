@@ -227,8 +227,11 @@ the same options and Docker engine.
 With just `-state-dir`, acknowledged output and its SSE IDs also survive a
 crash. Reconnect to the same execution with `Last-Event-ID`. The 1 MiB and
 event-count limits still apply. Tail-mode readers behind the retained window
-receive a truncation marker. Old-format records for interrupted work retain
-their original `409 invalid_state` behavior for nonzero cursors.
+receive a truncation marker. If the guest dropped unread bytes during an
+outage, the daemon commits a new `truncated` ID and both stream offsets
+together before publishing the suffix. An upgrade does not renumber gaps
+already recorded by an older daemon. Interrupted records without a live
+event log still return `409 invalid_state` for nonzero cursors.
 
 `-recover-running` requires `-guest-agent auto`. Native CLI/SDK executions
 and managed background commands started in an eligible guest keep their

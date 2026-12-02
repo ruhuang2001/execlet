@@ -509,9 +509,9 @@ func pump(log *eventLog, kind EventType, r io.Reader) {
 	carry := 0
 	for {
 		n, err := r.Read(buf[carry:])
-		if gap, ok := err.(interface{ ResumeOffset() int64 }); ok {
+		if gap, ok := errors.AsType[*OutputGap](err); ok {
 			carry = 0
-			log.resumeOutput(kind, gap.ResumeOffset())
+			log.resumeOutput(gap)
 			continue
 		}
 		total := carry + n

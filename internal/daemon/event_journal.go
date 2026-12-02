@@ -46,7 +46,11 @@ func (l *eventLog) recordLocked(change outputChange) bool {
 		return true
 	}
 	change.After = l.nextID
-	if err := l.journal.append(l, change); err != nil {
+	return l.persistedLocked(l.journal.append(l, change))
+}
+
+func (l *eventLog) persistedLocked(err error) bool {
+	if err != nil {
 		l.failure = errorf(CodeUnavailable, "cannot persist execution output")
 		l.truncated = true
 		l.notifyLocked()
@@ -55,19 +59,24 @@ func (l *eventLog) recordLocked(change outputChange) bool {
 	return true
 }
 
-func (w *eventJournal) checkpoint(l *eventLog) error {
+func (l *eventLog) retainedCheckpoint() eventCheckpoint {
+	return eventCheckpoint{Events: l.events, StdoutOffset: l.stdoutOffset, StderrOffset: l.stderrOffset, Truncated: l.truncated}
+}
+
+func (w *eventJournal) checkpoint(cp eventCheckpoint) error {
 	j := w.store
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.failure != nil {
 		return j.failure
 	}
-	j.failure = w.checkpointLocked(l)
+	j.failure = w.checkpointLocked(cp)
 	return j.failure
 }
 
-func (w *eventJournal) checkpointLocked(l *eventLog) error {
-	data, err := json.Marshal(eventCheckpoint{Version: 1, Name: w.name, Events: l.events, StdoutOffset: l.stdoutOffset, StderrOffset: l.stderrOffset, Truncated: l.truncated})
+func (w *eventJournal) checkpointLocked(cp eventCheckpoint) error {
+	cp.Version, cp.Name = 1, w.name
+	data, err := json.Marshal(cp)
 	if err != nil {
 		return err
 	}
@@ -93,7 +102,7 @@ func (w *eventJournal) append(l *eventLog, change outputChange) (err error) {
 	}
 	data = append(data, '\n')
 	if w.size+len(data) > maxEventJournalBytes || w.changes >= 2*MaxOutputEvents {
-		if err := w.checkpointLocked(l); err != nil {
+		if err := w.checkpointLocked(l.retainedCheckpoint()); err != nil {
 			return err
 		}
 	}
@@ -155,6 +164,10 @@ func (j *Journal) readEventLogs(entries []os.DirEntry, executions map[string][]s
 }
 
 func (l *eventLog) restoreEvents(events []Event, stdoutOffset, stderrOffset int64, truncated bool) {
+	l.indexed, l.retained, l.outputEvents, l.nextID = 0, 0, 0, 0
+	l.stdout.Reset()
+	l.stderr.Reset()
+	l.complete = false
 	l.events = events
 	l.stdoutOffset, l.stderrOffset, l.truncated = stdoutOffset, stderrOffset, truncated
 	for _, ev := range events {
@@ -249,7 +262,7 @@ func (l *eventLog) replayChange(c outputChange) error {
 			if !l.keepTail || *c.ResumeOffset < 0 || *c.ResumeOffset > math.MaxInt64-MaxOutputBytes || len(c.Data) != 0 {
 				return errors.New("invalid stream resume")
 			}
-			l.resumeTailLocked(c.Stream, *c.ResumeOffset)
+			l.replayLegacyResume(c.Stream, *c.ResumeOffset)
 			return nil
 		}
 		if len(c.Data) == 0 || len(c.Data) > MaxEventDataBytes {
@@ -263,4 +276,20 @@ func (l *eventLog) replayChange(c outputChange) error {
 		return errors.New("unknown live event change")
 	}
 	return nil
+}
+
+func (l *eventLog) replayLegacyResume(kind EventType, offset int64) {
+	if l.outputEvents > 0 {
+		for i := range l.events {
+			l.dropOutputLocked(i)
+		}
+		l.markPrefixLocked(len(l.events))
+	} else if !l.truncated {
+		l.appendTruncationLocked()
+	}
+	if kind == EventStdout {
+		l.stdoutOffset = offset
+	} else {
+		l.stderrOffset = offset
+	}
 }

@@ -10,6 +10,7 @@ Verify that a matching name with a different owner, a different sandbox ID or a 
 ## Single-host crash recovery
 
 - Read stdout and stderr through the public event stream, kill the daemon, and reconnect with the last observed event ID. Replaying an acknowledged byte twice, dropping it, or reusing its ID for another event fails the run.
+- In tail mode, write 4 KiB during an outage; the last pre-crash cursor must resume without a marker or duplicate bytes. Then overflow the guest window during two more outages, first on stdout and then on stderr. From each pre-crash cursor expect a new `truncated` ID before the surviving suffix. Check the bytes, both absolute offsets, and replay from both the live journal and the terminal record. A journal containing older `resume_offset` entries must preserve the IDs already assigned to its output.
 - Keep a process alive across two daemon crashes. Verify its execution ID, one externally visible start, and the stdout and stderr it writes during the outages. A command that completes while disconnected must produce its original exit status.
 - Keep the guest's deadline running during an outage. After reattachment, cancellation must target the original job. Loss of the container or job identity must preserve the journaled output and produce an unknown exit status.
 - A native start must persist its intent before asking the backend to run it. A managed start must also persist the verified guest PID before returning it. A fresh client reconnecting after a crash must observe the same execution under that PID.

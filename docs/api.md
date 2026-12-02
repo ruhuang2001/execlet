@@ -577,7 +577,7 @@ data: {"id":"exe_456","state":"completed","exit_code":0,"termination_reason":"ex
 ```
 
 - Event IDs are decimal integers starting at 1 and increasing by 1 per event within an execution.
-- Types: `stdout` and `stderr` carry `{"data": "<chunk>"}`, at most 32 KiB per chunk; `truncated` carries `{"limit_bytes": <n>}` and is sent at most once; `complete` carries the full Execution and is always the last event.
+- Types: `stdout` and `stderr` carry `{"data": "<chunk>"}`, at most 32 KiB per chunk; `truncated` carries `{"limit_bytes": <n>}` and is sent at most once in default prefix mode. In [tail mode](#tail-retention) a reader can encounter more than one gap. `complete` carries the full Execution and is always the last event.
 - Output is text. Chunks are cut on UTF-8 boundaries, so a valid multi-byte character is never split across two events; a client that concatenates the chunks in order reproduces the retained output exactly. Bytes that are not valid UTF-8 cannot be represented in a JSON string: each output stream replaces them with U+FFFD independently, both in the events and in the retained `stdout`/`stderr` field, so a program that writes binary data should encode it (for example with base64) rather than rely on the stream.
 - `Last-Event-ID: <n>` replays only events with ID greater than `n`, then continues live. A non-integer value, or a value beyond the newest event of the execution, is `400 invalid_request`: no such event will ever exist, and a running execution would otherwise leave the caller waiting for a replay that cannot arrive.
 - The server sends a `: ping` comment every 15 seconds while the stream is open, including while output is flowing.
@@ -588,7 +588,7 @@ data: {"id":"exe_456","state":"completed","exit_code":0,"termination_reason":"ex
 
 | Limit | Value | Behavior when exceeded |
 |---|---|---|
-| Retained output per execution (stdout + stderr) | 1 MiB | the last chunk is cut to the budget, backing up to a UTF-8 boundary if necessary; one `truncated` event is sent and `output_truncated: true` is set; the process keeps running |
+| Retained output per execution (stdout + stderr) | 1 MiB | default prefix mode cuts the last chunk to the budget at a UTF-8 boundary; tail mode drops old chunks instead. Both report `output_truncated: true`; the process keeps running |
 | Output events per execution | 4096 | same as above |
 | Open event streams per sandbox | 32 | additional streams receive `429 rate_limited` until a slot is released |
 | Executions retained per sandbox | 200 | eligible completed records are dropped with their output and idempotency keys; all active executions and the most recently completed one are protected. `404 not_found` afterwards |
@@ -659,6 +659,8 @@ Return a single FileEntry for an absolute path, including the link target for a 
 ## Tail retention
 
 Set `output_tail: true` when starting an execution to keep the most recent output within the 1 MiB and event-count limits. Clients first check for `execution.output-tail.v1`. Reusing an idempotency key requires the same retention mode. Each eviction drops complete oldest events to preserve character boundaries. A replay from a cursor that predates the window starts with a `truncated` marker. Retained events keep their original IDs across reconnect and durable recovery. The default mode keeps the initial output up to the same limits.
+
+If the guest discards bytes the daemon never read, the daemon assigns `truncated` a new event ID before it publishes the surviving suffix. A client resuming from the last pre-gap ID therefore sees the marker; a client resuming from the marker itself skips it. If all unread bytes still fit, reattachment alone does not emit a marker.
 
 ## Interactive terminals
 

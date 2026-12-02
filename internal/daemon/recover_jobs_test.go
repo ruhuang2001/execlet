@@ -89,6 +89,65 @@ func openRecoveryStore(t *testing.T, dir string, b *recoveryGuest, opts ...Optio
 	return s
 }
 
+func TestRecoveryPreservesLegacyTailCursors(t *testing.T) {
+	const id, token = "exe_0000000000000001", "legacy-guest-job-token"
+	dir := filepath.Join(t.TempDir(), "state")
+	p := &recoveryJob{output: "abcXYZ", code: 17, done: make(chan struct{})}
+	close(p.done)
+	b := &recoveryGuest{jobs: map[string]*recoveryJob{token: p}}
+	s := openRecoveryStore(t, dir, b)
+	sb, err := s.Create(t.Context(), CreateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := storedSandbox{Version: 1, Sandbox: sb, Container: b.container, LastActivity: sb.CreatedAt, Executions: []string{id}}
+	if err := s.journal.write(sb.ID+".json", manifest); err != nil {
+		t.Fatal(err)
+	}
+	ex := Execution{ID: id, SandboxID: sb.ID, Command: []string{"witness"}, State: ExecRunning, StartedAt: sb.CreatedAt}
+	base := sb.ID + "-" + id
+	if err := s.journal.write(base+".json", storedExecution{Version: 2, OutputTail: true, RecoveryToken: token, Execution: ex}); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"version":1,"name":"` + base + `.events","events":[]}
+{"after":0,"stream":"stdout","data":"YQ=="}
+{"after":1,"stream":"stdout","resume_offset":3}
+{"after":1,"stream":"stderr","resume_offset":0}
+{"after":1,"stream":"stdout","data":"WA=="}
+`
+	if err := os.WriteFile(filepath.Join(dir, base+".events"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openRecoveryStore(t, dir, b)
+	st, err := s.Events(sb.ID, id, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var events []Event
+	for {
+		batch, done, err := st.Next(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, batch...)
+		if done {
+			break
+		}
+	}
+	if len(events) != 3 || events[0].ID != 2 || string(events[0].Data) != "X" || events[1].ID != 3 || string(events[1].Data) != "YZ" || events[2].ID != 4 || events[2].Type != EventComplete {
+		t.Fatalf("replay from legacy cursor 1: %+v", events)
+	}
+	if got := events[2].Execution; got == nil || got.StdoutOffset != 3 || got.Stdout != "XYZ" || !got.OutputTruncated || got.ExitCode == nil || *got.ExitCode != 17 {
+		t.Fatalf("recovered execution: %+v", got)
+	}
+}
+
 func startRecoveryJob(t *testing.T, s *Sandboxes, sandboxID, key string) *execution {
 	t.Helper()
 	ex, created, err := s.StartExecution(t.Context(), sandboxID, ExecuteRequest{Command: []string{key}, IdempotencyKey: key})

@@ -85,6 +85,12 @@ type ReattachBackend interface {
 	ForgetExecution(ctx context.Context, containerID, executionID, token string) error
 }
 
+type OutputGap struct {
+	StdoutOffset, StderrOffset int64
+}
+
+func (*OutputGap) Error() string { return "guest output gap" }
+
 type Process interface {
 	Stdout() io.Reader
 	Stderr() io.Reader

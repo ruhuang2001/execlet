@@ -65,6 +65,9 @@ active job accounted for. A graceful shutdown ends active work.
 
 Reconnect to the original execution using the last SSE event ID the client
 consumed. Tail retention can drop older events and signals that gap explicitly.
+If the guest dropped unread bytes during the outage, even the last pre-crash
+cursor receives `truncated` before the surviving output. Do not concatenate
+chunks across this marker as if they were contiguous.
 An interrupted execution from an older journal without live events returns
 `409 invalid_state` for a nonzero cursor. Its execution snapshot remains available.
 

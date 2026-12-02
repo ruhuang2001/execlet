@@ -690,8 +690,11 @@ paths:
         Server-sent events. Event IDs are decimal integers starting at 1 and
         increasing by 1 per event within an execution. Types are stdout and
         stderr carrying data of at most 32 KiB per chunk, truncated carrying
-        limit_bytes and sent at most once, and complete carrying the full
-        Execution and always sent last. Output is text: chunks are cut on UTF-8
+        limit_bytes, and complete carrying the full Execution and always sent
+        last. Prefix retention sends truncated at most once. In tail mode a
+        reader behind the window receives a marker; if the guest discarded
+        output the daemon never read, a new truncated ID precedes the retained
+        suffix even for the last pre-gap cursor. Output is text: chunks are cut on UTF-8
         boundaries so a valid multi-byte character is never split across two
         events, and bytes that are not valid UTF-8 are replaced with U+FFFD in
         each stream independently. Last-Event-ID replays only events with a

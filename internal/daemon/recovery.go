@@ -275,7 +275,7 @@ func (s *Sandboxes) saveExecution(ex *execution, snapshot Execution, events []Ev
 	}
 	snapshot.Stdout, snapshot.Stderr = "", ""
 	if snapshot.State == ExecRunning && ex.log.journal.size == 0 {
-		if err := ex.log.journal.checkpoint(ex.log); err != nil {
+		if err := ex.log.journal.checkpoint(ex.log.retainedCheckpoint()); err != nil {
 			return err
 		}
 	}

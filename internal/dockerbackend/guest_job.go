@@ -152,8 +152,12 @@ func (p *guestProcess) follow() {
 		outEnd := req.Offset + int64(len(result.Stdout))
 		errEnd := req.ErrOffset + int64(len(result.Stderr))
 		if result.Next > outEnd || result.ErrNext > errEnd {
-			p.stdout.resumeAt(result.Next - int64(len(result.Stdout)))
-			p.stderr.resumeAt(result.ErrNext - int64(len(result.Stderr)))
+			gap := &daemon.OutputGap{
+				StdoutOffset: result.Next - int64(len(result.Stdout)),
+				StderrOffset: result.ErrNext - int64(len(result.Stderr)),
+			}
+			p.stdout.resumeAt(gap)
+			p.stderr.resumeAt(gap)
 			p.stdout.waitForNextRead()
 			p.stderr.waitForNextRead()
 		}

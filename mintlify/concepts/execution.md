@@ -119,6 +119,24 @@ different `command`, `cwd`, `env`, `stdin`, `timeout_ms`, or `output_tail`
 returns `409 idempotency_conflict` rather than running different work. A valid
 change to `timeout_seconds` on a replay does not change the original deadline.
 
+A start can fail in three ways that need different handling:
+
+- **Guest handshake fails before dispatch.** The server discards the start.
+  The key and the execution slot stay free. The sandbox, its files and other
+  running commands are unaffected.
+- **`502 backend_error` with `execution_id`.** Docker may have accepted the
+  command, but no process observer was obtained. The server keeps that
+  execution as `completed` with `termination_reason: unknown`, retires the
+  sandbox and requests its removal. Later starts in that sandbox, including
+  same-key replays, return `409 invalid_state`.
+- **`503 unavailable` with `execution_id`.** The server accepted the start but
+  could not persist its identity. The error does not tell you whether the
+  command finished or whether its record survives a daemon restart.
+
+When the error body carries `execution_id`, the command may already have run.
+Inspect it with `GET /v1/sandboxes/{sandbox_id}/executions/{execution_id}` in
+the original sandbox. Do not start it again under a new key to find out.
+
 <Note>
 A key is remembered only while its execution record is retained. When history
 drops the record, the key goes with it; a later retry with that key then starts

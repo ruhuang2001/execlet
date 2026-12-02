@@ -152,6 +152,15 @@ except Error as error:
 
 `error.code` is the stable field to branch on; the message text is not.
 
+If `start_execution` gets a 502 or 503 that identifies an execution, the command
+may already have run. When a same-key retry then fails (including with a 409)
+or names another execution, the SDK raises that first error with its original
+`status_code`, `code` and `message`. `error.execution` carries the sandbox and
+execution IDs, not a confirmed outcome, and `error.idempotency_key` is the key
+actually sent, including a generated one. Inspect the record with
+`client.get_execution(error.execution.sandbox_id, error.execution.id)` instead
+of starting the command again.
+
 `exec` and `exec_stream` raise `Error` for failed commands, including
 `nonzero_exit` for an ordinary nonzero exit. The exception can carry the final
 `execution`. To handle the terminal snapshot yourself, call `start_execution`

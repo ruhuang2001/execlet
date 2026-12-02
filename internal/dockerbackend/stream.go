@@ -10,6 +10,19 @@ import (
 
 const bufferCap = 1 << 20
 
+type tailWriter struct {
+	stream *bufferedStream
+	last   **bufferedStream
+}
+
+func (w tailWriter) Write(p []byte) (int, error) {
+	if prev := *w.last; prev != nil && prev != w.stream {
+		prev.waitForNextRead()
+	}
+	*w.last = w.stream
+	return w.stream.Write(p)
+}
+
 type bufferedStream struct {
 	mu      sync.Mutex
 	cond    *sync.Cond

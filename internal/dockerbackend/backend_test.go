@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ruhuang2001/execlet/internal/daemon"
+	"github.com/ruhuang2001/execlet/internal/dockerapi"
 )
 
 func TestCreateSendsLimitsAndLabels(t *testing.T) {
@@ -306,6 +309,64 @@ func TestExecRunsWrappedCommandAndDemuxes(t *testing.T) {
 	}
 	if strings.Join(actual, " ") != "python3 -c print(1)" {
 		t.Errorf("real command = %v", actual)
+	}
+}
+
+type execFrameTransport []byte
+
+func (frames execFrameTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	var body io.Reader
+	switch r.URL.Path {
+	case "/containers/fixture/exec":
+		body = strings.NewReader(`{"Id":"cmd"}`)
+	case "/exec/cmd/start":
+		body = bytes.NewReader(frames)
+	default:
+		return nil, errors.New("unexpected Docker request: " + r.URL.Path)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+}
+
+func TestExecTailDiagnosticCannotOvertakeBulkOutput(t *testing.T) {
+	for name, first := range map[string]byte{"stdout-first": 1, "stderr-first": 2} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const diagnostic = "final diagnostic"
+				bulk := strings.Repeat("x", daemon.MaxOutputBytes+1)
+				var frames bytes.Buffer
+				writeFrame(&frames, first, bulk)
+				writeFrame(&frames, 3-first, diagnostic)
+				b := New(dockerapi.New("http://docker", &http.Client{Transport: execFrameTransport(frames.Bytes())}))
+				p, err := b.Exec(t.Context(), "fixture", daemon.ExecSpec{Command: []string{"job"}, OutputTail: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				older, newer := p.Stdout(), p.Stderr()
+				if first == 2 {
+					older, newer = newer, older
+				}
+				var got strings.Builder
+				go func() {
+					if _, err := io.Copy(&got, newer); err != nil {
+						t.Error(err)
+					}
+				}()
+				if _, err := io.CopyN(io.Discard, older, int64(len(bulk))); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if got.Len() != 0 {
+					t.Errorf("received %q while the last bulk read was still being handled", got.String())
+				}
+				if n, err := io.Copy(io.Discard, older); n != 0 || err != nil {
+					t.Fatalf("extra bulk output: %d bytes, %v", n, err)
+				}
+				synctest.Wait()
+				if got.String() != diagnostic {
+					t.Errorf("final diagnostic = %q, want %q", got.String(), diagnostic)
+				}
+			})
+		})
 	}
 }
 

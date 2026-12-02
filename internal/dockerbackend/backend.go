@@ -427,10 +427,15 @@ func (b *Backend) Exec(ctx context.Context, containerID string, spec daemon.Exec
 		stderr:       errW,
 		done:         make(chan struct{}),
 	}
+	var stdout, stderr io.Writer = outW, errW
+	if spec.OutputTail {
+		var last *bufferedStream
+		stdout, stderr = tailWriter{outW, &last}, tailWriter{errW, &last}
+	}
 	go func() {
 		defer close(p.done)
 		defer stopStream()
-		err := dockerapi.Demux(stream, outW, errW)
+		err := dockerapi.Demux(stream, stdout, stderr)
 		_ = stream.Close()
 		_ = outW.Close()
 		_ = errW.Close()

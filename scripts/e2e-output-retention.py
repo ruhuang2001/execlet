@@ -88,11 +88,12 @@ def main():
                     time.sleep(0.05)
                 raise TimeoutError(path)
 
-            cmd = [
-                "python3",
-                "-c",
-                "import sys;sys.stdout.write('BEGIN'+'x'*(2**20+200_000)+'END');sys.stdout.flush();sys.stderr.write('FINAL ERROR')",
-            ]
+            def diagnostic_command(bulk, final, message):
+                return ["python3", "-c",
+                        f"import sys; sys.{bulk}.write('BEGIN'+'x'*(2**20+200_000)+'END'); "
+                        f"sys.{bulk}.flush(); sys.{final}.write({message!r})"]
+
+            cmd = diagnostic_command("stdout", "stderr", "FINAL ERROR")
             _, prefix = complete({"command": cmd})
             assert (
                 prefix["output_truncated"]
@@ -121,12 +122,16 @@ def main():
                 assert burst.get(stream + "_offset", 0) + len(burst[stream]) == size, stream
             assert not burst["stdout"] and 0 < len(burst["stderr"]) <= LIMIT
             path, tail = complete(payload)
-            assert (
-                tail["output_truncated"]
-                and tail["stdout"].endswith("END")
-                and tail["stderr"] == "FINAL ERROR"
-            ), "true tail lost"
-            assert len((tail["stdout"] + tail["stderr"]).encode()) <= LIMIT
+            _, reverse = complete({"command": diagnostic_command("stderr", "stdout", "FINAL OUTPUT"),
+                                   "output_tail": True})
+            source = "BEGIN" + "x" * (LIMIT + 200_000) + "END"
+            for result, bulk, final, message in ((tail, "stdout", "stderr", "FINAL ERROR"),
+                                                  (reverse, "stderr", "stdout", "FINAL OUTPUT")):
+                assert result["exit_code"] == 0 and result["output_truncated"]
+                offset = result[bulk + "_offset"]
+                assert 0 < offset <= len(source) - 3 and result[bulk] == source[offset:], bulk
+                assert result[final] == message and result.get(final + "_offset", 0) == 0, f"true {final} tail lost"
+                assert len((result[bulk] + result[final]).encode()) <= LIMIT
 
             def replay(execution_path, snapshot):
                 events = request("GET", execution_path + "/events", raw=True)
@@ -186,6 +191,7 @@ def main():
                 prefix_bytes=len(prefix["stdout"]),
                 tail_bytes=len(tail["stdout"] + tail["stderr"]),
                 stderr=tail["stderr"],
+                reverse_stdout=reverse["stdout"],
                 suffix=tail["stdout"][-3:],
                 first_event_id=ids[0],
                 last_event_id=ids[-1],

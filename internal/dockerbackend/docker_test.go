@@ -7,12 +7,15 @@ import (
 	"crypto/rand"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ruhuang2001/execlet/internal/daemon"
 	"github.com/ruhuang2001/execlet/internal/dockerapi"
+	"github.com/ruhuang2001/execlet/internal/guestprotocol"
 )
 
 func dockerSocket(t *testing.T) string {
@@ -243,6 +246,147 @@ func derefInt(v *int) int {
 		return -1
 	}
 	return *v
+}
+
+type heldGuestOutput struct {
+	*guestProcess
+	release <-chan struct{}
+}
+
+func (p heldGuestOutput) Stdout() io.Reader {
+	<-p.release
+	return p.guestProcess.Stdout()
+}
+
+type unavailableGuestSignals struct{ heldGuestOutput }
+
+func (unavailableGuestSignals) CancelWithGrace(time.Duration) (bool, error) {
+	return false, io.ErrUnexpectedEOF
+}
+
+func (unavailableGuestSignals) KillManaged() (bool, error) { return false, io.ErrUnexpectedEOF }
+
+type slowGuestReader struct {
+	*Backend
+	release            chan struct{}
+	target             *guestProcess
+	signalsUnavailable bool
+}
+
+func (b *slowGuestReader) Exec(ctx context.Context, id string, spec daemon.ExecSpec) (daemon.Process, error) {
+	p, err := b.Backend.Exec(ctx, id, spec)
+	if err != nil || !spec.OutputTail {
+		return p, err
+	}
+	b.target = p.(*guestProcess)
+	held := heldGuestOutput{b.target, b.release}
+	if b.signalsUnavailable {
+		return unavailableGuestSignals{held}, nil
+	}
+	return held, nil
+}
+
+func TestRealGuestCancelWhileOutputPending(t *testing.T) {
+	const exit = "print('ready', flush=True); sys.exit(17)"
+	const ignoreTerm = "signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
+	for _, tc := range []struct {
+		name, program          string
+		reason                 daemon.Reason
+		code                   int
+		managedWithoutRecovery bool
+		signalsUnavailable     bool
+		wantRemoval            bool
+	}{
+		{name: "already-exited", program: exit, reason: daemon.ReasonExited, code: 17},
+		{name: "deadline-stopping", program: ignoreTerm, reason: daemon.ReasonTimeout, code: 137},
+		{name: "live", program: "signal.signal(signal.SIGTERM, lambda *_: sys.exit(23)); print('ready', flush=True); time.sleep(60)", reason: daemon.ReasonCanceled, code: 23},
+		{name: "managed-needs-kill", program: ignoreTerm, reason: daemon.ReasonCanceled, code: 137, managedWithoutRecovery: true},
+		{name: "signals-unconfirmed-exited", program: exit, reason: daemon.ReasonExited, code: 17, signalsUnavailable: true},
+		{name: "signals-unconfirmed-live", program: ignoreTerm, signalsUnavailable: true, wantRemoval: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			h := newRealHarness(t)
+			if err := h.be.SetGuestAgent("auto", true); err != nil {
+				t.Fatal(err)
+			}
+			b := &slowGuestReader{Backend: h.be, release: make(chan struct{}), signalsUnavailable: tc.signalsUnavailable}
+			release := sync.OnceFunc(func() { close(b.release) })
+			defer release()
+			h.s = daemon.New(b, daemon.WithOwnerLabel(h.owner), daemon.WithRunningRecovery(!tc.managedWithoutRecovery),
+				daemon.WithCancelGrace(time.Second), daemon.WithCancelDeadline(2*time.Second))
+			journal, err := daemon.OpenJournal(filepath.Join(t.TempDir(), "state"), h.owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = journal.Close() })
+			if err := h.s.Recover(ctx, journal, b); err != nil {
+				t.Fatal(err)
+			}
+			sb, err := h.s.Create(ctx, daemon.CreateRequest{Image: new("python:3.12-alpine"), Network: new(daemon.NetworkNone), MaxConcurrentExecutions: new(2)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sibling := h.exec(sb.ID, "sh", "-c", "echo ready; until test -e /tmp/finish-sibling; do sleep .05; done; exit 29")
+			h.waitFor("live sibling", 5*time.Second, func() bool { return h.output(sb.ID, sibling) == "ready\n" })
+			req := daemon.ExecuteRequest{Command: []string{"python3", "-c", "import signal, sys, time; " + tc.program}, OutputTail: true}
+			if tc.reason == daemon.ReasonTimeout {
+				req.TimeoutSeconds = new(2)
+			}
+			if tc.managedWithoutRecovery {
+				req.TimeoutMS = new(int64(0))
+			}
+			ex, _, err := h.s.StartExecution(ctx, sb.ID, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := b.target
+			if (p.token == "") != tc.managedWithoutRecovery {
+				t.Fatal("target started with the wrong recovery mode")
+			}
+			h.waitFor("guest state before late cancel", 8*time.Second, func() bool {
+				var state protocol.Result
+				if err := p.g.call(ctx, 'C', protocol.Request{Op: "read", ID: ex.ID, RecoveryToken: p.token}, &state); err != nil {
+					t.Fatal(err)
+				}
+				return string(state.Stdout) == "ready\n" && state.Done == (tc.reason == daemon.ReasonExited) &&
+					(state.Reason == "timeout") == (tc.reason == daemon.ReasonTimeout)
+			})
+			reply, err := h.s.CancelExecution(ctx, sb.ID, ex.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release()
+			done := h.waitCompleted(sb.ID, ex.ID)
+			if tc.wantRemoval {
+				gone, err := h.be.Liveness(ctx, p.g.id)
+				if err != nil || gone != daemon.LivenessMissing {
+					t.Fatalf("unconfirmed live job survived fallback: container=%s, err=%v", gone, err)
+				}
+				h.waitCompleted(sb.ID, sibling)
+				return
+			}
+			if reply.State != daemon.ExecRunning || reply.TerminationReason != nil || reply.ExitCode != nil {
+				t.Fatalf("cancel published a terminal outcome before output drained: %+v", reply)
+			}
+			var reason daemon.Reason
+			if done.TerminationReason != nil {
+				reason = *done.TerminationReason
+			}
+			if reason != tc.reason || derefInt(done.ExitCode) != tc.code || done.Stdout != "ready\n" {
+				t.Errorf("result: reason=%s exit=%d stdout=%q, want %s/%d with final output", reason, derefInt(done.ExitCode), done.Stdout, tc.reason, tc.code)
+			}
+			if sb, err := h.s.Get(sb.ID); err != nil || sb.State != daemon.StateRunning {
+				t.Fatalf("cancel retired the sibling's sandbox: state=%s, err=%v", sb.State, err)
+			}
+			if _, err := h.be.capture(ctx, p.g.id, []string{"touch", "/tmp/finish-sibling"}); err != nil {
+				t.Fatal(err)
+			}
+			if other := h.waitCompleted(sb.ID, sibling); other.TerminationReason == nil || *other.TerminationReason != daemon.ReasonExited || derefInt(other.ExitCode) != 29 {
+				t.Fatalf("sibling did not exit on its own: %+v", other)
+			}
+		})
+	}
 }
 
 func (h *realHarness) run(sandboxID string, req daemon.ExecuteRequest) daemon.Execution {

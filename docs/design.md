@@ -200,14 +200,15 @@ Implementation: [SDK streaming](../sandbox-go/stream.go),
 
 ### Cancellation
 
-- Cancellation is an explicit request: `POST .../executions/{execution_id}/cancel`. The server terminates the command's process group, including from the paused state. The normal path waits for completion; the bounded container-removal fallback can return a nonterminal snapshot, as described in [implementation limits](api.md#implementation-limits).
+- Cancellation is an explicit request: `POST .../executions/{execution_id}/cancel`. The server targets the selected command, resuming a paused sandbox first. For guest jobs, the guest decides whether cancellation or its deadline won the race with exit. A slow output reader can delay the final snapshot, but does not justify killing siblings once the guest confirms exit. See [cancellation and removal](api.md#cancellation-and-removal).
 - In the SDK, canceling the caller's context triggers that request with a fresh, short-lived context, because the original context can no longer carry a request.
 - If the caller cancels while an execution start is in flight, the SDK cannot know whether the server accepted it. It repeats the start with the same idempotency key to learn the execution ID, then cancels it. If that recovery fails, it returns a `cancel_unconfirmed` error carrying the key, so nothing runs unnoticed.
 - The CLI never calls HTTP directly except for `doctor`'s health probe. Earlier builds had a CLI path that bypassed the SDK's start-recovery logic and leaked a running command; the SDK is the only client of the HTTP layer.
 
 #### Cancellation and process cleanup
 
-This flow starts while the SDK is waiting on a running execution. The SDK
+This flow shows Docker process-group signaling without guest job control,
+while the SDK is waiting on a running execution. The SDK
 uses a fresh five-second context for the cancel request. The server's
 default signal grace period is two seconds; if termination is still
 unconfirmed after escalation, it falls back to removing the container.

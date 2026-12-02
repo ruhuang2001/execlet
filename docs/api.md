@@ -103,7 +103,7 @@ container liveness, and finally the exit code:
 | `exited` | the process exited without a higher-priority reason; unexplained 137 is included only with one configured slot |
 | `unknown` | unexplained exit 137 with multiple configured slots, unconfirmed runtime start without a process observer, or interrupted execution after durable restart recovery; a non-success SDK outcome |
 
-`canceled` and `timeout` are intents the server records before it acts; a later intent does not replace the first. The periodic eviction sweep can also finalize an execution directly as `evicted` when the container is gone. Exit code 137 alone never implies `oom`.
+A guest-agent job reports whether cancellation or its own deadline signaled it. Receiving `/cancel` does not replace an earlier timeout or a natural exit. Without guest job control, the daemon records its intent before signaling. The periodic eviction sweep can also finalize an execution directly as `evicted` when the container is gone. Exit code 137 alone never implies `oom`.
 
 ### `GET /v1/capabilities`
 
@@ -457,7 +457,9 @@ uses the larger execution-request JSON budget.
 
 ### `POST /v1/sandboxes/{sandbox_id}/executions/{execution_id}/cancel`
 
-No body. Records canceled intent, sends SIGTERM to the process group, and waits up to 2 seconds for completion before SIGKILL. It then waits up to 8 more seconds before requesting container removal and marking the sandbox `killed` with `kill_reason: requested`. These are wait budgets: backend calls add time, and the caller disconnecting its cancel request does not shorten them — the server finishes the escalation on its own so a client timeout cannot turn a slow signal into container removal. After removal, it waits up to 2 more seconds and returns `200` with the latest Execution snapshot, which can still be nonterminal. Canceling an already completed execution returns it unchanged. See [cancellation and removal](#cancellation-and-removal).
+No body. Returns `200` with the latest execution snapshot; an already completed record is unchanged. A guest-agent job that has exited or is already stopping for its deadline keeps its own result. The server waits up to 10 seconds for that result; if output is still draining, the snapshot can say `running`. Poll the execution or follow its events. A late cancel does not remove the sandbox in this case.
+
+For a live target, the server sends SIGTERM, waits up to 2 seconds, then tries SIGKILL. A lost signal reply is not proof of either cancellation or exit. After up to 8 more seconds, if termination still cannot be confirmed, the server attempts container removal (`kill_reason: requested`) and waits up to 2 more seconds. For a guest job it checks the job itself before removal: a confirmed exit needs no fallback even if output is pending. Backend calls add time; disconnecting does not shorten these waits. See [cancellation and removal](#cancellation-and-removal).
 
 ### `GET /v1/sandboxes/{sandbox_id}/executions/{execution_id}/events`
 
@@ -618,10 +620,9 @@ forgotten key starts a new command; there is no guaranteed time-based or
 
 ### Cancellation and removal
 
-In the normal cancellation path, the handler waits for completion. In the current
-container-removal fallback, the handler waits for a bounded period and returns
-the latest execution snapshot; backend removal failures or delayed completion
-can leave that snapshot nonterminal. Clients must inspect `state` and must not
+The handler waits for a bounded period and returns the latest execution snapshot.
+Pending output from an exited guest job or unconfirmed container removal can
+leave that snapshot nonterminal. Clients must inspect `state` and must not
 treat an HTTP response alone as proof that every process has stopped. The SDK
 has its own five-second cancellation deadline, so it can return
 `ErrCancelUnconfirmed` while server cleanup is still in progress.

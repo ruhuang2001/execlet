@@ -89,6 +89,11 @@ attempts to remove the container. That fallback can stop other commands and
 discard the writable layer; it can also be needed if the in-guest signal
 helper cannot start. Signaling a group does not cover processes that left it.
 
+For guest-agent jobs, the guest reports whether cancellation or its deadline
+signaled the job. A late cancel preserves a natural exit or a timeout already
+in progress. If the guest confirms exit but the server is still collecting
+output, the sandbox stays up and the returned snapshot may still say `running`.
+
 Check the returned state and `termination_reason`. A cancel request can race
 with completion or return before a terminal result is confirmed. If SDK
 cancellation reports `cancel_unconfirmed`, inspect the execution by ID before

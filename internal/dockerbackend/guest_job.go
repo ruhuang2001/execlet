@@ -199,36 +199,50 @@ func (p *guestProcess) Wait() (int, error) {
 	}
 	return p.result.ExitCode, nil
 }
-func (p *guestProcess) signal(op string, grace time.Duration) (bool, error) {
+func (p *guestProcess) control(op string, grace time.Duration) (protocol.Result, error) {
 	select {
 	case <-p.done:
-		return false, nil
+		return p.result, p.err
 	default:
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), daemon.BackendCallTimeout)
+	defer cancel()
 	var result protocol.Result
-	err := p.g.call(context.Background(), 'K', protocol.Request{ID: p.id, Op: op, RecoveryToken: p.token, CancelGraceNS: int64(grace)}, &result)
+	err := p.g.call(ctx, 'K', protocol.Request{ID: p.id, Op: op, RecoveryToken: p.token, CancelGraceNS: int64(grace)}, &result)
 	if daemon.CodeOf(err) == daemon.CodeNotFound {
-		<-p.done
-		return false, p.err
+		select {
+		case <-p.done:
+			return p.result, p.err
+		case <-ctx.Done():
+		}
 	}
-	return result.Signaled, err
+	return result, err
 }
 func (p *guestProcess) Signal(sig daemon.Signal) error {
 	op := "kill"
 	if sig == daemon.SignalTerm {
 		op = "term"
 	}
-	_, err := p.signal(op, 0)
+	_, err := p.control(op, 0)
 	return err
 }
-func (p *guestProcess) KillManaged() (bool, error) { return p.signal("kill", 0) }
+func (p *guestProcess) KillManaged() (bool, error) {
+	result, err := p.control("kill", 0)
+	return result.Signaled, err
+}
 
-func (p *guestProcess) CancelWithGrace(grace time.Duration) error {
+func (p *guestProcess) CancelWithGrace(grace time.Duration) (bool, error) {
+	op := "cancel"
 	if p.token == "" {
-		return p.Signal(daemon.SignalTerm)
+		op = "term"
 	}
-	_, err := p.signal("cancel", grace)
-	return err
+	result, err := p.control(op, grace)
+	return result.Signaled, err
+}
+
+func (p *guestProcess) Exited() (bool, error) {
+	result, err := p.control("status", 0)
+	return result.Done, err
 }
 
 func (b *Backend) terminal(ctx context.Context, container string, req protocol.Request) (protocol.Result, error) {

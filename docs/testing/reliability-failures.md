@@ -20,6 +20,10 @@ Verify that a matching name with a different owner, a different sandbox ID or a 
 - At the commit of each affected job outcome, the on-disk sandbox must already be killed. In Docker, reopen a fixture from the old write order with its original process still alive: a different key must get `409 invalid_state`, not another slot. The daemon control case drops a cleanup reply for a known exit and must still admit a different key.
 - Verify cleanup against Docker's owner label and save the results as a JSON report.
 
+## Guest cancellation
+
+`TestRealGuestCancelWhileOutputPending` holds host output past both signal waits while a sibling runs. A cancel after guest exit must preserve `exited/17`; one after the guest's deadline sent TERM must preserve `timeout/137`. A live TERM handler must report `canceled/23`; a managed job without guest-owned escalation that ignores TERM must report `canceled/137`. In each case the final output must arrive and the sibling must still be able to exit on its own. With signal calls unavailable, a separate guest status confirming exit must spare the sandbox, while a still-live target must trigger actual container removal.
+
 ## Runtime: real Docker behind a private fault proxy
 
 - Normal keyed start and replay execute one side effect and return one identity.

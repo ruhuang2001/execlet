@@ -651,13 +651,16 @@ paths:
       operationId: cancelExecution
       summary: Cancel an execution
       description: >-
-        Records canceled intent and signals the process group with SIGTERM.
-        Waits up to 2 seconds before SIGKILL, then up to 8 more seconds before
-        best-effort container removal. Backend calls add time and request
-        cancellation can shorten these waits. Removal marks the sandbox killed
-        with kill_reason requested. After removal, waits up to 2 more seconds
-        and returns the latest snapshot, which may remain nonterminal.
-        Canceling an already completed execution returns it unchanged.
+        Requests SIGTERM for the selected execution. A guest job that has exited
+        or is already stopping for its deadline keeps its outcome; the server waits
+        up to 10 seconds for the snapshot without escalating. Otherwise it waits up
+        to 2 seconds before SIGKILL and up to 8 more before best-effort container
+        removal. A lost signal reply does not confirm termination. A confirmed
+        guest exit does not require removal while output drains. The fallback
+        marks the sandbox killed with kill_reason requested and waits up to 2 more
+        seconds. Backend calls add time; disconnecting does not shorten the waits.
+        Returns the latest snapshot, which can still be running. Already completed
+        executions are unchanged.
       responses:
         '200':
           description: The latest execution snapshot; inspect state to confirm completion.
@@ -669,6 +672,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':

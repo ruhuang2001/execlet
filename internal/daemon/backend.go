@@ -99,7 +99,9 @@ type Process interface {
 }
 
 type GracefulCanceler interface {
-	CancelWithGrace(time.Duration) error
+	ManagedProcess
+	CancelWithGrace(time.Duration) (signaled bool, err error)
+	Exited() (bool, error)
 }
 
 type Backend interface {

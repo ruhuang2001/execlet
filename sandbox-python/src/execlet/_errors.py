@@ -22,7 +22,7 @@ class Error(Exception):
     def __init__(
         self, code: str, message: str = "", *, status_code: int = 0,
         execution: Execution | None = None, idempotency_key: str = "",
-        cause: BaseException | None = None,
+        cause: BaseException | None = None, resume_offset: int | None = None,
     ):
         self.code = code
         self.message = message or "sandbox: " + code
@@ -30,6 +30,7 @@ class Error(Exception):
         self.execution = execution
         self.idempotency_key = idempotency_key
         self.cause = cause
+        self.resume_offset = resume_offset
         super().__init__(self.message)
         if cause is not None:
             self.__cause__ = cause

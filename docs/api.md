@@ -406,8 +406,19 @@ observation outlives that budget and the initiating HTTP request. The preceding
 OOM baseline read and any cleanup have separate bounded budgets; five seconds
 is not an end-to-end HTTP latency guarantee. Docker start is never retried.
 
+If the guest handshake fails **before** the user command is dispatched, the
+server discards that start intent. The key and slot remain free; the sandbox,
+its files and other running commands are unaffected by the failed start.
+
+With `-recover-running`, an eligible native command keeps its execution slot
+until no live member remains in its Linux session, even if its leader exited
+and the descendants closed their standard streams. Its deadline still applies
+to those descendants. A timeout can therefore carry the leader's real exit
+code. Ordinary Docker exec waits for the leader and its output, not for such
+detached-output descendants. Managed commands keep their existing semantics.
+
 If Docker may have accepted user code but no process observer was obtained,
-the server returns `502 backend_error` identifying the retained execution.
+the server returns `502 backend_error` with the retained `execution_id`.
 With or without durable state, the invocation/key remains recorded with
 `state: completed`, `termination_reason: unknown`, null exit code and
 `output_truncated: true`. The server retires the sandbox and requests container
@@ -421,6 +432,11 @@ If a managed process observer exists but PID confirmation fails, the existing
 observer and remote deadline remain active instead; the key stays retained and
 no duplicate is started. See the [background contract](e2b-background-commands.md).
 
+A `503 unavailable` with `execution_id` means the start was accepted but the
+daemon could not persist its identity. Inspect that ID in the original sandbox;
+the error does not establish whether the command has finished or whether the
+record will survive a restart. Do not start it under a new key to find out.
+
 #### One-shot stdin
 
 The ExecuteRequest stdin field sends UTF-8 text once, followed by EOF. At most
@@ -431,16 +447,16 @@ Set stdin on ExecuteRequest and pass it to the execution start endpoint, then st
 returned execution. Older servers ignore this field; require a server that
 implements the input contract.
 
-A keyed replay must match command, env, cwd and stdin. Input is staged in a
-private temporary directory, opened and unlinked before the command runs,
-with a bounded best-effort cleanup after startup failure or completion. If the
-runtime is unreachable, paused, or cannot start a cleanup process, container
-removal is the final cleanup boundary. Execution history retains only an input
-fingerprint. List responses never contain input or output. Get and complete-SSE
-snapshots only contain input when the command prints it. Runtime administrators can inspect live input; this is not a secret vault.
-
-Non-empty stdin requires writable /tmp and /bin/mkdir, /bin/rm and /bin/rmdir
-in the image. Missing staging tools cause backend_error before user execution.
+A keyed replay must match command, env, cwd and stdin. A recoverable native
+job receives stdin directly from the guest agent; there is no staging file.
+Ordinary Docker exec stages non-empty input in a private directory under
+`/tmp`, then opens and unlinks it before the command runs. Only that path
+requires writable `/tmp` and `/bin/mkdir`, `/bin/rm` and `/bin/rmdir` in the
+image. If best-effort cleanup cannot run, container removal is the final
+cleanup boundary. Managed (`timeout_ms`) commands reject non-empty stdin.
+Execution history retains only an input fingerprint. List responses never
+contain input or output. Get and complete-SSE snapshots contain input only
+when the command prints it. Runtime administrators can inspect live input.
 
 Command metadata remains limited to 1 MiB total UTF-8 bytes, counting one
 separator byte per argv element. Larger commands return 413 payload_too_large;
@@ -679,7 +695,7 @@ Send JSON with positive `rows` and `cols` up to 65535. Success returns 204.
 
 ### `GET /v1/sandboxes/{sandbox_id}/terminals/{terminal_id}/events`
 
-Read SSE output from a persistent terminal. Supply a byte offset in `Last-Event-ID` to resume. Each `stdout` event contains base64 `data` and a `truncated` flag for lost history. A `closed` event signals the final output. Disconnecting leaves the shell running.
+Read SSE output from a persistent terminal. Supply a byte offset in `Last-Event-ID` to resume. Each `stdout` event contains base64 `data` and a `truncated` flag for lost history. Its numeric ID is the offset **after** those bytes; the first available byte is `id - decoded byte length`. The byte-stream SDKs report `terminal_gap` before delivering a truncated chunk. Resume at the offset in that error to read the retained bytes once. A `closed` event signals the final output. Disconnecting leaves the shell running.
 
 ### `DELETE /v1/sandboxes/{sandbox_id}/terminals/{terminal_id}`
 

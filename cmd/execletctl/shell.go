@@ -57,7 +57,19 @@ func (in *invocation) shell(args []string) int {
 	signal.Notify(resizes, syscall.SIGWINCH)
 	defer signal.Stop(resizes)
 	done := make(chan error, 1)
-	go func() { done <- client.StreamTerminal(ctx, sb, id, 0, in.stdout) }()
+	go func() {
+		var offset uint64
+		for {
+			err := client.StreamTerminal(ctx, sb, id, offset, in.stdout)
+			gap, ok := errors.AsType[*sandbox.Error](err)
+			if !ok || gap.Code != "terminal_gap" || gap.ResumeOffset <= offset {
+				done <- err
+				return
+			}
+			offset = gap.ResumeOffset
+			_, _ = fmt.Fprintf(in.stderr, "execletctl: terminal output lost; resuming at byte %d\n", offset)
+		}
+	}()
 	input := make(chan error, 1)
 	go func() {
 		var data [4096]byte

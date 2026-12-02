@@ -77,6 +77,9 @@ mounted volume contents.
   prerequisites. `volumes.v1` indicates configured support, not storage
   health. Execlet retries cleanup of a failed allocation in the background;
   it stays hidden and counts against the limit until cleanup is confirmed.
+  If the host remounts a volume read-only, new attachments are refused, even
+  with `read_only: true`. You can still delete a detached volume if its ext4
+  mount matches the recorded backing image. A different backing image blocks deletion.
   If a host process still holds the backing loop device open after unmount,
   the image and quota slot stay reserved. Close that reference and retry DELETE.
 - `429 rate_limited`: Delete a detached volume before creating another.
@@ -88,8 +91,10 @@ mounted volume contents.
   upload leaves the previous file intact. Multi-entry archives and writes
   inside commands are not transactional.
 
-If Docker loses the outcome of a sandbox create, the volume stays reserved,
-even after execletd restarts. An empty Docker lookup can precede a late
+If execletd stops during image preparation, before it can send the Docker
+create, recovery frees the attachment. If the create might already have been
+sent, or an older journal cannot distinguish the two cases, the volume stays
+reserved even after execletd restarts. An empty Docker lookup can precede a late
 container creation. Execlet waits for the matching container and confirmed
 removal. If no container ever appears, the hold has no automatic expiry;
 ask the host operator to investigate. Do not edit the journal or unmount

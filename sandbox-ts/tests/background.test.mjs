@@ -101,6 +101,17 @@ test('E2B writes return the destination on a legacy empty response', async t => 
   assert.deepEqual(await sb.files.write('/work/file', 'replacement'), {name: 'file', path: '/work/file'});
 });
 
+test('E2B text writes preserve leading BOM, NUL and surrogate pairs but reject unpaired surrogates', async t => {
+  const { create, calls } = fixture(t, c => c.method === 'PUT' ? new Response(null, { status: 204 }) : undefined);
+  const sb = await create();
+  calls.length = 0;
+  await sb.files.write('text', '\uFEFF\0🌍');
+  for (const data of ['\uD800', '\uFEFFbad\uDFFF']) {
+    await assert.rejects(sb.files.write('text', data), InvalidArgumentError);
+  }
+  assert.deepEqual(calls.map(c => [c.method, [...c.body]]), [['PUT', [0xef, 0xbb, 0xbf, 0, 0xf0, 0x9f, 0x8c, 0x8d]]]);
+});
+
 test('native additive fields fail before mutation on old servers; basic execution still works', async t => {
   const { calls } = fixture(t, c => c.path === '/v1/capabilities' ? failure('not_found', 404) : undefined);
   const native = new Client({ domain: 'http://sdk.test', maxRetries: -1 });
@@ -218,6 +229,33 @@ test('completed attach uses snapshot outcome without SSE or prefix', async t => 
     assert.equal(result.exitCode, code); assert.equal(result.stdout, ''); assert.equal(result.stderr, '');
     if (code) assert(result instanceof CommandExitError);
   }
+  assert.equal(calls.filter(c => c.path.endsWith('/events')).length, 0);
+});
+
+test('truncated same-key start replay exposes retained output; fresh attach to it exposes none', async t => {
+  const snapshot = done({ output_truncated: true, stdout: 'retained out', stderr: 'retained err' });
+  let starts = 0;
+  const { create, calls } = fixture(t, c => {
+    if (c.path === base + '/executions') {
+      if (++starts === 1) throw new TypeError('lost accepted reply');
+      return json(snapshot);
+    }
+    if (c.path === base + '/commands/' + pid) return json({ execution: snapshot, last_event_id: 12 });
+  });
+  const sb = await create(), callbacks = [];
+  const options = { onStdout: c => callbacks.push(c), onStderr: c => callbacks.push(c) };
+  const replay = await sb.commands.run('true', { ...options, background: true });
+  const attach = await sb.commands.connect(pid, options);
+  for (const [handle, stdout, stderr] of [[replay, snapshot.stdout, snapshot.stderr], [attach, '', '']]) {
+    const error = await rejected(handle.wait());
+    assert(error instanceof AdapterError);
+    assert.equal(error.code, 'output_truncated'); assert.equal(error.outputTruncated, true);
+    assert.equal(error.executionId, eid); assert.equal(error.terminationReason, 'exited');
+    assert.deepEqual([error.stdout, error.stderr, handle.stdout, handle.stderr], [stdout, stderr, stdout, stderr]);
+  }
+  assert.deepEqual(callbacks, []);
+  const bodies = calls.filter(c => c.path === base + '/executions').map(c => c.body);
+  assert.equal(bodies.length, 2); assert.ok(bodies[0].idempotency_key); assert.deepEqual(bodies[0], bodies[1]);
   assert.equal(calls.filter(c => c.path.endsWith('/events')).length, 0);
 });
 
@@ -434,7 +472,10 @@ test('unconfirmed start/attach identity and watermark never produce fake handles
   const sb = await create();
   const error = await rejected(sb.commands.run('true', { background: true }));
   assert.equal(error.code, 'start_unconfirmed'); assert.equal(error.executionId, eid);
-  assert.equal((await rejected(sb.commands.connect(pid))).code, 'start_unconfirmed');
+  const key = calls.find(c => c.path === base + '/executions').body.idempotency_key;
+  assert.match(key, /^[a-f0-9]{32}$/); assert.equal(error.idempotencyKey, key);
+  const attach = await rejected(sb.commands.connect(pid));
+  assert.equal(attach.code, 'start_unconfirmed'); assert.equal(attach.idempotencyKey, undefined);
   invalid = 'cursor'; assert.equal((await rejected(sb.commands.connect(pid))).code, 'incompatible_server');
   assert.equal(calls.filter(c => c.path.endsWith('/events')).length, 0);
 });

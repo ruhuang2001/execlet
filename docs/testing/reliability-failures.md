@@ -12,8 +12,11 @@ Verify that a matching name with a different owner, a different sandbox ID or a 
 - Read stdout and stderr through the public event stream, kill the daemon, and reconnect with the last observed event ID. Replaying an acknowledged byte twice, dropping it, or reusing its ID for another event fails the run.
 - In tail mode, write 4 KiB during an outage; the last pre-crash cursor must resume without a marker or duplicate bytes. Then overflow the guest window during two more outages, first on stdout and then on stderr. From each pre-crash cursor expect a new `truncated` ID before the surviving suffix. Check the bytes, both absolute offsets, and replay from both the live journal and the terminal record. A journal containing older `resume_offset` entries must preserve the IDs already assigned to its output.
 - Keep a process alive across two daemon crashes. Verify its execution ID, one externally visible start, and the stdout and stderr it writes during the outages. A command that completes while disconnected must produce its original exit status.
+- Overflow the guest tail with UTF-8 text on both streams. Each retained suffix must match the original bytes, with no replacement characters or offsets counted in characters.
 - Keep the guest's deadline running during an outage. After reattachment, cancellation must target the original job. Loss of the container or job identity must preserve the journaled output and produce an unknown exit status.
+- After the leader exits and all output closes, an ordinary Docker command must return its exit code. An eligible recoverable command with a surviving session member must still hold its slot and enforce its deadline.
 - A native start must persist its intent before asking the backend to run it. A managed start must also persist the verified guest PID before returning it. A fresh client reconnecting after a crash must observe the same execution under that PID.
+- Remove the initial managed PID from a crash fixture and reattach by the original execution identity. Kill the daemon a second time and remove the container: the PID must survive even though the exit status is unknown.
 - Reopen an older journal and exercise conservative recovery. A cursor into an unrecorded stream must fail explicitly. A partial final journal write must leave earlier acknowledged events readable, and a corrupt committed record must prevent adoption.
 - If the guest rejects a completion acknowledgement, retain the terminal outcome and its retry token. A full history of pending acknowledgements must still serve existing idempotency keys and pause new starts until an acknowledgement succeeds.
 - In daemon tests, take the journal directory offline after two jobs have produced output. Complete them and prune under a combined output budget. Restore the directory and reopen it: the original keys must still return both real exit codes without another start.
@@ -27,6 +30,7 @@ Verify that a matching name with a different owner, a different sandbox ID or a 
 ## Runtime: real Docker behind a private fault proxy
 
 - Normal keyed start and replay execute one side effect and return one identity.
+- A lost guest hello before the start frame must leave the key free, preserve a sibling and its file, and record no execution. Losing the reply after a real start must reconcile the original ID without another start, both with and without a durable job token (`scripts/guest-transport-probe.py`).
 - Forward a user command to Docker, observe its marker, then lose the start
   response. Retrying the same key must never execute the command again. Retain
   the uncertain execution as `unknown`, with no exit code and incomplete output.
@@ -40,6 +44,7 @@ Verify that a matching name with a different owner, a different sandbox ID or a 
   It must finish with all output after its initiating HTTP request has ended.
 - Repeat uncertain starts with durable state enabled and with managed commands;
   preserve existing PID-handshake behavior when an observable process exists.
+- A stalled final OOM read must not prevent slot reuse or override an otherwise confirmed normal exit (`TestStalledCompletionCounterDoesNotHoldExecutionSlot`).
 - Failed removal must stay visible and retryable, including resource reservations.
   All verification containers are owned by this run and independently removed.
 - Directory listing under the non-root compatibility image must use the bounded
@@ -59,6 +64,8 @@ Verify that a matching name with a different owner, a different sandbox ID or a 
   retaining the requested identity and start key when available.
 - Confirmed terminal cancellation still reports `ErrCanceled`; transport failure
   remains unconfirmed. ExecStream must not relabel uncertainty as cancellation.
+- Cancellation before dispatch must not send a start or cancel. Cancellation during backoff after dispatch must reconcile the original key. A later refusal must not erase evidence of a retained execution. Partial SSE frames must not advance the resume cursor; a new observer must accept an attach cursor.
+- A truncated terminal frame must report the first retained byte before delivering any of it. A 303 or 307 must not forward an archive upload or terminal input to the redirect target.
 
 Run the public SDK regressions with `go test -race ./sandbox-go`. Runtime cases
 belong to `scripts/e2e-operations.py`, which is exercised in installed E2B CI.

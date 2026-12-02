@@ -34,11 +34,16 @@ func classifyWithAttribution(ctx context.Context, s sampler, containerID string,
 	}
 
 	if attributeOOM && oomBaseline >= 0 {
-		if current, err := s.OOMKillCount(ctx, containerID); err == nil && current > oomBaseline {
+		probe, cancel := backendCtx(ctx)
+		current, err := s.OOMKillCount(probe, containerID)
+		cancel()
+		if err == nil && current > oomBaseline {
 			return ExecOutcome{Reason: ReasonOOM, ExitCode: exitCode}
 		}
 	}
 
+	ctx, cancel := backendCtx(ctx)
+	defer cancel()
 	ambiguous := exitCode == 137 || exitCode < 0
 	samples := 1
 	if ambiguous {

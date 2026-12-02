@@ -62,6 +62,10 @@ func Dial(ctx context.Context, socketPath string) (*Backend, error) {
 func (b *Backend) Ping(ctx context.Context) error { return b.api.Ping(ctx) }
 
 func (b *Backend) Create(ctx context.Context, spec daemon.ContainerSpec) (string, error) {
+	return b.CreateWithCheckpoint(ctx, spec, nil)
+}
+
+func (b *Backend) CreateWithCheckpoint(ctx context.Context, spec daemon.ContainerSpec, checkpoint daemon.CreateCheckpoint) (string, error) {
 	if len(spec.Mounts) > 0 && b.guestMode != "auto" {
 		return "", errors.New("persistent volumes require the guest agent")
 	}
@@ -98,21 +102,33 @@ func (b *Backend) Create(ctx context.Context, spec daemon.ContainerSpec) (string
 		cfg.HostConfig.Mounts = append(cfg.HostConfig.Mounts, dockerapi.Mount{Type: "bind", Source: m.Source, Target: m.Target, ReadOnly: m.ReadOnly, BindOptions: dockerapi.BindOptions{NonRecursive: true}})
 	}
 
+	create := func() (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", errors.Join(dockerapi.ErrCreateNotSent, err)
+		}
+		if err := checkpoint.SetPending(true); err != nil {
+			return "", errors.Join(dockerapi.ErrCreateNotSent, err)
+		}
+		return b.api.ContainerCreate(ctx, spec.Name, cfg)
+	}
 	archive, deliveryErr := b.guestImage(ctx, &cfg)
-	id, err := b.api.ContainerCreate(ctx, spec.Name, cfg)
+	id, err := create()
 	if err != nil && dockerapi.IsNoSuchImage(err) {
+		if err := checkpoint.SetPending(false); err != nil {
+			return "", err
+		}
 		if pullErr := b.api.PullImage(ctx, spec.Image); pullErr != nil {
 			return "", fmt.Errorf("dockerbackend: pull %s: %w", spec.Image, pullErr)
 		}
 		cfg.Image = spec.Image
 		archive, deliveryErr = b.guestImage(ctx, &cfg)
-		id, err = b.api.ContainerCreate(ctx, spec.Name, cfg)
+		id, err = create()
 	}
 	if dockerapi.IsConflict(err) && spec.Name != "" {
 		if reclaimErr := b.reclaimStoppedContainer(ctx, spec); reclaimErr != nil {
 			return "", &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox container name is in use", Err: errors.Join(err, reclaimErr)}
 		}
-		id, err = b.api.ContainerCreate(ctx, spec.Name, cfg)
+		id, err = create()
 	}
 	if dockerapi.IsConflict(err) {
 		return "", &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox container name is in use", Err: err}
@@ -128,11 +144,10 @@ func (b *Backend) Create(ctx context.Context, spec daemon.ContainerSpec) (string
 			if len(spec.Mounts) > 0 {
 				return daemon.PendingVolumeCreatePrefix + sandboxID, createErr
 			}
-			prefix := pendingCreatePrefix
 			if spec.Standby {
-				prefix = daemon.PendingStandbyCreatePrefix
+				return daemon.PendingStandbyCreatePrefix + sandboxID, createErr
 			}
-			return prefix + sandboxID + ":" + owner, createErr
+			return pendingCreatePrefix + sandboxID + ":" + owner, createErr
 		}
 		return "", createErr
 	}
@@ -146,7 +161,7 @@ func (b *Backend) Create(ctx context.Context, spec daemon.ContainerSpec) (string
 	}
 	if err := b.api.ContainerStart(ctx, id); err != nil {
 		startErr := fmt.Errorf("dockerbackend: start container: %w", err)
-		if len(spec.Mounts) != 0 {
+		if len(spec.Mounts) != 0 || spec.Standby {
 			return id, startErr
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), daemon.BackendCallTimeout)
@@ -183,10 +198,10 @@ func (b *Backend) Create(ctx context.Context, spec daemon.ContainerSpec) (string
 
 const pendingCreatePrefix = "pending-create:"
 
-func (b *Backend) ResolveVolumeCreate(ctx context.Context, sandboxID, owner string) (string, error) {
+func (b *Backend) ResolvePendingCreate(ctx context.Context, sandboxID, owner string) (string, error) {
 	c, err := b.inspectSandbox(ctx, sandboxID, owner)
 	if dockerapi.IsNotFound(err) || errors.Is(err, daemon.ErrNotFound) {
-		return "", daemon.ErrVolumeCreateUnconfirmed
+		return "", daemon.ErrCreateUnconfirmed
 	}
 	return c.ID, err
 }
@@ -229,19 +244,15 @@ func (b *Backend) reclaimStoppedContainer(ctx context.Context, spec daemon.Conta
 }
 
 func (b *Backend) Remove(ctx context.Context, containerID string) error {
+	if strings.HasPrefix(containerID, daemon.PendingStandbyCreatePrefix) || strings.HasPrefix(containerID, daemon.PendingVolumeCreatePrefix) {
+		return daemon.ErrCreateUnconfirmed
+	}
 	if pending, ok := strings.CutPrefix(containerID, pendingCreatePrefix); ok {
-		standbyID, standby := strings.CutPrefix(containerID, daemon.PendingStandbyCreatePrefix)
-		if standby {
-			pending = standbyID
-		}
 		sandboxID, owner, valid := strings.Cut(pending, ":")
 		if !valid || sandboxID == "" || owner == "" {
 			return errors.New("invalid pending create identity")
 		}
 		c, err := b.inspectSandbox(ctx, sandboxID, owner)
-		if standby && dockerapi.IsNotFound(err) {
-			return fmt.Errorf("standby create still unconfirmed: %w", err)
-		}
 		if err != nil {
 			return notFound(err, "find unconfirmed container %s", sandboxID)
 		}

@@ -31,14 +31,15 @@ type Journal struct {
 }
 
 type storedSandbox struct {
-	TerminalIDs  []string          `json:"terminal_ids,omitempty"`
-	HasTerminals bool              `json:"has_terminals,omitzero"`
-	Version      int               `json:"version"`
-	Sandbox      Sandbox           `json:"sandbox"`
-	Container    string            `json:"container"`
-	Env          map[string]string `json:"env"`
-	LastActivity time.Time         `json:"last_activity"`
-	Executions   []string          `json:"executions"`
+	VolumeCreatePhase volumeCreatePhase `json:"volume_create_phase,omitempty"`
+	TerminalIDs       []string          `json:"terminal_ids,omitempty"`
+	HasTerminals      bool              `json:"has_terminals,omitzero"`
+	Version           int               `json:"version"`
+	Sandbox           Sandbox           `json:"sandbox"`
+	Container         string            `json:"container"`
+	Env               map[string]string `json:"env"`
+	LastActivity      time.Time         `json:"last_activity"`
+	Executions        []string          `json:"executions"`
 }
 type storedExecution struct {
 	RecoveryToken string    `json:"recovery_token,omitempty"`
@@ -231,7 +232,7 @@ func (s *Sandboxes) saveSandboxExceptLocked(sb *sandbox, omit string) error {
 		}
 	}
 	slices.Sort(terminalIDs)
-	err := s.journal.write(sb.id+".json", storedSandbox{TerminalIDs: terminalIDs, Version: 1, Sandbox: sb.snapshot(), Container: sb.container, Env: sb.opts.env, LastActivity: sb.lastActivity, Executions: ids, HasTerminals: len(terminalIDs) > 0})
+	err := s.journal.write(sb.id+".json", storedSandbox{VolumeCreatePhase: sb.volumeCreatePhase, TerminalIDs: terminalIDs, Version: 1, Sandbox: sb.snapshot(), Container: sb.container, Env: sb.opts.env, LastActivity: sb.lastActivity, Executions: ids, HasTerminals: len(terminalIDs) > 0})
 	if err != nil {
 		return errorf(CodeUnavailable, "cannot persist sandbox state")
 	}
@@ -287,6 +288,10 @@ func (s *Sandboxes) saveExecution(ex *execution, snapshot Execution, events []Ev
 }
 
 func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBackend) error {
+	if s.owner != "" && s.owner != j.owner {
+		return errors.New("sandbox owner does not match state directory")
+	}
+	s.owner = j.owner
 	entries, err := os.ReadDir(j.dir)
 	if err != nil {
 		return err
@@ -335,6 +340,9 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		if v.State != StatePending && v.State != StateRunning && v.State != StatePaused && v.State != StateKilled {
 			return errors.New("invalid recovered sandbox state")
 		}
+		if phase := value.VolumeCreatePhase; phase != "" && ((phase != volumePreparing && phase != volumeDispatching) || len(v.Mounts) == 0 || value.Container != "" || (v.State != StatePending && v.State != StateKilled)) {
+			return errors.New("invalid volume create phase")
+		}
 		if strings.HasPrefix(value.Container, PendingVolumeCreatePrefix) &&
 			(value.Container != PendingVolumeCreatePrefix+v.ID || len(v.Mounts) == 0 || v.State != StateKilled) {
 			return errors.New("invalid pending volume attachment record")
@@ -365,6 +373,10 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 	if err != nil {
 		return err
 	}
+	standbys, err := j.readStandbyIntents(entries, seen, containers)
+	if err != nil {
+		return err
+	}
 	owned, err := backend.Owned(ctx, j.owner)
 	if err != nil {
 		return err
@@ -377,7 +389,7 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		ownedSet[id] = true
 	}
 	for _, value := range sandboxes {
-		if !ownedSet[value.Container] && value.Sandbox.State != StatePending && !strings.HasPrefix(value.Container, PendingVolumeCreatePrefix) {
+		if !ownedSet[value.Container] && value.Sandbox.State != StatePending && value.VolumeCreatePhase != volumeDispatching && !strings.HasPrefix(value.Container, PendingVolumeCreatePrefix) {
 			continue
 		}
 		for _, mount := range value.Sandbox.Mounts {
@@ -420,8 +432,8 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 				sb.idempotency[ex.key] = ex
 			}
 		}
-		pendingVolume := sb.container == PendingVolumeCreatePrefix+sb.id ||
-			(len(opts.mounts) != 0 && sb.state == StatePending && sb.container == "")
+		pendingVolume := sb.container == PendingVolumeCreatePrefix+sb.id || value.VolumeCreatePhase == volumeDispatching ||
+			(len(opts.mounts) != 0 && sb.state == StatePending && sb.container == "" && value.VolumeCreatePhase == "")
 		switch {
 		case pendingVolume:
 			sb.container = PendingVolumeCreatePrefix + sb.id
@@ -446,7 +458,11 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		}
 		spec := ContainerSpec{Runtime: opts.runtime, Image: opts.image, MemoryMB: opts.memoryMB, PidsLimit: opts.pidsLimit, NanoCPUs: opts.nanoCPUs, Network: opts.network}
 		if (!unsafe || pendingVolume) && len(opts.mounts) > 0 {
-			spec.Mounts, err = s.volumes.bind(sb.id, opts.mounts)
+			access := volumeWritable
+			if pendingVolume {
+				access = volumeIdentity
+			}
+			spec.Mounts, err = s.volumes.bind(sb.id, opts.mounts, access)
 			if err != nil {
 				return fmt.Errorf("recover sandbox %s volume attachments: %w", sb.id, err)
 			}
@@ -503,14 +519,14 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 			}
 			if pendingVolume {
 				err := s.resolveVolumeCreate(ctx, sb)
-				pendingVolume = errors.Is(err, ErrVolumeCreateUnconfirmed)
+				pendingVolume = errors.Is(err, ErrCreateUnconfirmed)
 				if err != nil && !pendingVolume {
 					return fmt.Errorf("resolve sandbox %s during volume recovery: %w", sb.id, err)
 				}
 			}
 			if pendingVolume {
 				s.reservationLive[sb.id] = false
-				s.retryIDs[sb.container] = sb.id
+				s.retryIDs[sb.container] = removalRetry{sandboxID: sb.id}
 				s.backend.(*PolicyBackend).allocations[sb.container] = spec
 			} else {
 				if sb.container != "" {
@@ -534,6 +550,11 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		s.order = append(s.order, sb)
 		if err := s.saveSandboxLocked(sb); err != nil {
 			return err
+		}
+	}
+	for _, intent := range standbys {
+		if err := s.restoreStandby(ctx, intent, ownedSet); err != nil {
+			return fmt.Errorf("restore standby %s: %w", intent.SandboxID, err)
 		}
 	}
 	for id := range ownedSet {

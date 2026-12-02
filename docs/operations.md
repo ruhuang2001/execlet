@@ -67,8 +67,10 @@ Templates exclude mounted contents. File API errors distinguish a full
 volume from a read-only one. For requests and failure handling, see the
 [volume API](api.md#post-v1volumes) and [operator guide](../mintlify/operations/volumes.md).
 
-If Docker loses the result of a sandbox create, execletd keeps the volume
-and its admission reservation through restart. An initial Docker `404`
+If the daemon crashes during image inspection, before it records that Docker
+create may have been sent, recovery releases the attachment and reservation.
+Once create may have been sent, execletd keeps both through restart. Older
+pending records lack this distinction and are treated as possibly sent. An initial Docker `404`
 does not rule out a late completion. The daemon waits for the matching
 container, records its exact ID, and releases the volume after confirmed
 removal. If the request never produces a container, there is no automatic
@@ -244,6 +246,13 @@ terminal causes conservative retirement of the affected sandbox. Graceful
 shutdown still terminates active work. Process checkpoints and transfer to a
 second host have a separate [design](checkpoint-and-failover.md).
 
+For an eligible native execution the guest tracks the whole Linux session:
+its slot and deadline remain active until the last live member exits, even
+when the leader has exited and the descendants closed their standard streams.
+Managed commands already track their session. If reattachment first proves a
+managed PID, the daemon journals it before serving traffic, so a second crash
+can lose the outcome without losing that PID.
+
 After reattachment an unexplained exit 137 is classified as `unknown` because
 the daemon lacks continuous OOM attribution across the outage. If the guest
 cannot acknowledge cleanup and its execution history is full, new starts
@@ -394,7 +403,7 @@ Replace the example digest with the installed image ID or repository digest. Inc
 
 The daemon counts each standby container against every deployment budget from the beginning of provisioning. It validates resource limits before making an instance available. An incoming request claims a matching image digest, memory size, CPU limit, PID limit, network and runtime under one lock. A miss takes the usual creation path subject to available quota. The pool assigns the sandbox ID, Docker name and ownership labels at provisioning. Admission claims that identity atomically. The sandbox lifetime starts at handoff. Each instance goes to one user and is discarded on deletion. The background worker replenishes the configured target while capacity is available. Failed provisioning records a warning and backs off per profile from 2 to 60 seconds. The `execlet_prewarm_ready` metric counts instances available for handoff.
 
-On a journaled restart the daemon reconciles each delivered sandbox against its durable record. It removes unclaimed owner-labelled containers, then starts filling the pool. Graceful shutdown lets a pending standby create settle and retries removal of unassigned containers within a bounded interval. If Docker still cannot confirm cleanup, the daemon logs the outstanding count and owner. On startup it reclaims orphan containers visible on that engine for the same owner.
+On graceful shutdown the daemon gives pending standby creates time to settle and retries removal within a bounded interval. If Docker still cannot confirm cleanup, it logs the count and owner. With `-state-dir`, the replacement daemon restores delivered sandboxes from their records and keeps unresolved standby reservations, even if the container appears only after readiness. It checks the owner and sandbox labels, records the exact container ID, and retries deletion by that ID. A `404` for that ID confirms removal and frees the slot; a `404` by name before the ID is known does not. Without a state directory, startup can reclaim only owner-labelled orphans already visible in its Docker scan.
 
 Changing a named template switches new requests to its current digest. On its next reconciliation, the pool removes excess standby containers for the old digest and fills the new target. Deleting an alias leaves its pool target dormant, including across restarts. Registering that name again reactivates it.
 
@@ -423,7 +432,9 @@ Runsc exposes a virtualized cgroup hierarchy to the guest. Policy verification t
   exit code. The probe distinguishes a surviving sandbox that runs a new
   command from an evicted sandbox whose container is no longer running.
   A scoped OOM kill does not identify the guest victim; exit 137 alone is
-  not evidence of an OOM kill.
+  not evidence of an OOM kill. The final OOM counter read has its own
+  five-second budget. If it fails, liveness checks have a separate five-second
+  budget; a missing counter is not evidence of OOM.
 
 On a dedicated Linux host with cgroup v2 and both Docker runtimes registered,
 run `make build runtime-image`, then:

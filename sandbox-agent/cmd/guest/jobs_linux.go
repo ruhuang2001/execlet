@@ -356,6 +356,9 @@ func (j *job) wait(cmd *exec.Cmd, readDone chan struct{}, timeout, grace time.Du
 	}
 	j.mu.Lock()
 	err := cmd.Wait()
+	if j.tail != nil {
+		j.tail.flush()
+	}
 	if cmd.ProcessState == nil {
 		fmt.Fprintln(os.Stderr, err)
 		j.exit = -1

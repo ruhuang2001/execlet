@@ -8,9 +8,36 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
+	"sync/atomic"
 	"time"
 )
+
+type executionStart struct {
+	sandboxID  string
+	invocation ExecuteRequest
+	dispatched atomic.Bool
+	retained   *Error
+}
+
+var legacyRetainedID = regexp.MustCompile(`\bretained execution ([^;\s]+)`)
+
+func (s *executionStart) remember(e *Error, id string) {
+	if s.retained != nil || (e.StatusCode != http.StatusBadGateway && (e.StatusCode != http.StatusServiceUnavailable || id == "")) {
+		return
+	}
+	if id == "" {
+		match := legacyRetainedID.FindStringSubmatch(e.Message)
+		if match == nil {
+			return
+		}
+		id = match[1]
+	}
+	e.Execution = &Execution{ID: id, SandboxID: s.sandboxID}
+	e.IdempotencyKey = s.invocation.IdempotencyKey
+	s.retained = e
+}
 
 func (c *Client) StartExecution(ctx context.Context, sandboxID string, req ExecuteRequest) (*Execution, error) {
 	if len(req.Command) == 0 {
@@ -48,43 +75,58 @@ func (c *Client) StartExecution(ctx context.Context, sandboxID string, req Execu
 		return nil, err
 	}
 
-	ex, err := c.startExecution(ctx, sandboxID, req)
-	if err == nil {
-		return ex, nil
+	start := &executionStart{sandboxID: sandboxID, invocation: req}
+	ex, err := c.startExecution(ctx, start)
+	if cause := ctx.Err(); start.dispatched.Load() && cause != nil && errors.Is(err, cause) {
+		return c.recoverStart(ctx, start)
 	}
-	if !isCanceled(err) {
-		return nil, err
-	}
-	return c.recoverStart(sandboxID, req)
+	return ex, err
 }
 
-func (c *Client) startExecution(ctx context.Context, sandboxID string, req ExecuteRequest) (*Execution, error) {
+func (c *Client) startExecution(ctx context.Context, start *executionStart) (*Execution, error) {
 	resp, err := c.do(ctx, request{
 		method:     http.MethodPost,
-		path:       "/v1/sandboxes/" + url.PathEscape(sandboxID) + "/executions",
-		body:       req,
+		path:       "/v1/sandboxes/" + url.PathEscape(start.sandboxID) + "/executions",
+		body:       start.invocation,
 		repeatable: true,
+		start:      start,
 	})
+	var ex Execution
+	if err == nil {
+		err = decode(resp, &ex)
+	}
 	if err != nil {
+		if start.retained != nil && !errors.Is(err, ctx.Err()) {
+			return nil, start.retained
+		}
+		if e, ok := errors.AsType[*Error](err); ok && start.dispatched.Load() {
+			e.IdempotencyKey = start.invocation.IdempotencyKey
+		}
 		return nil, err
 	}
-	var ex Execution
-	if err := decode(resp, &ex); err != nil {
-		return nil, err
+	if start.retained != nil && (ex.ID != start.retained.Execution.ID || ex.SandboxID != start.sandboxID) {
+		return nil, start.retained
 	}
 	return &ex, nil
 }
 
-func (c *Client) recoverStart(sandboxID string, req ExecuteRequest) (*Execution, error) {
-	recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 5e9)
+func (c *Client) recoverStart(ctx context.Context, start *executionStart) (*Execution, error) {
+	recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	ex, err := c.startExecution(recoverCtx, sandboxID, req)
+	sandboxID, key := start.sandboxID, start.invocation.IdempotencyKey
+	ex, err := c.startExecution(recoverCtx, start)
 	if err != nil {
+		if start.retained != nil {
+			err = start.retained
+		} else if recoverCtx.Err() != nil {
+			err = recoverCtx.Err()
+		}
 		return nil, &Error{
 			Code:           "cancel_unconfirmed",
 			Message:        "sandbox: the start was canceled but the server could not confirm what ran",
-			IdempotencyKey: req.IdempotencyKey,
+			Execution:      executionOf(err),
+			IdempotencyKey: key,
 			Cause:          err,
 		}
 	}
@@ -93,7 +135,7 @@ func (c *Client) recoverStart(sandboxID string, req ExecuteRequest) (*Execution,
 			Code:           "cancel_unconfirmed",
 			Message:        "sandbox: recovered start did not confirm the requested sandbox identity",
 			Execution:      &Execution{SandboxID: sandboxID},
-			IdempotencyKey: req.IdempotencyKey,
+			IdempotencyKey: key,
 		}
 	}
 	canceled, err := c.cancelConfirmed(recoverCtx, sandboxID, ex.ID)
@@ -102,14 +144,16 @@ func (c *Client) recoverStart(sandboxID string, req ExecuteRequest) (*Execution,
 			Code:           "cancel_unconfirmed",
 			Message:        "sandbox: the execution was started but could not be canceled",
 			Execution:      ex,
-			IdempotencyKey: req.IdempotencyKey,
+			IdempotencyKey: key,
 			Cause:          err,
 		}
 	}
 	return canceled, &Error{
-		Code:      string(ReasonCanceled),
-		Message:   "sandbox: execution canceled",
-		Execution: canceled,
+		Code:           string(ReasonCanceled),
+		Message:        "sandbox: execution canceled",
+		Execution:      canceled,
+		IdempotencyKey: key,
+		Cause:          ctx.Err(),
 	}
 }
 

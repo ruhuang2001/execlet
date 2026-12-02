@@ -25,9 +25,10 @@ const (
 )
 
 type Error struct {
-	Code    Code
-	Message string
-	Err     error
+	Code        Code   `json:"code"`
+	Message     string `json:"message"`
+	ExecutionID string `json:"execution_id,omitempty"`
+	Err         error  `json:"-"`
 }
 
 func (e *Error) Error() string {
@@ -53,9 +54,11 @@ func CodeOf(err error) Code {
 
 var ErrNotFound = errors.New("daemon: not found")
 
+var ErrStartNotSent = errors.New("daemon: execution start not sent")
+
 var ErrStartUnconfirmed = errors.New("daemon: execution start unconfirmed")
 
-var ErrVolumeCreateUnconfirmed = errors.New("daemon: Docker creation with volumes unconfirmed")
+var ErrCreateUnconfirmed = errors.New("daemon: container create unconfirmed")
 
 func backendError(err error) error {
 	if e, ok := errors.AsType[*Error](err); ok {

@@ -34,7 +34,8 @@ func (s *sandboxTools) runTool(ctx context.Context, in runInput) (toolOutput, er
 			return executionResult(ex, getInput{}), nil
 		}
 		if err != nil {
-			return toolOutput{}, err
+			return toolOutput{}, &sandbox.Error{Code: "observation_failed", Execution: ex, Cause: err,
+				Message: "Execution " + ex.ID + " was accepted but its outcome is unconfirmed. Use get_execution with this ID instead of starting it again"}
 		}
 		ex = final
 	}

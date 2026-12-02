@@ -116,8 +116,10 @@ filling the pool. On graceful shutdown, the daemon lets a pending standby create
 settle, then retries removal of unassigned standby containers for up to 5
 seconds. If Docker still cannot confirm cleanup, the daemon logs
 `prewarm cleanup deferred to recovery` with the owner and the remaining count.
-The next startup reclaims those orphan containers for the same owner on that
-engine.
+With `-state-dir`, the next daemon retains the reservation even if the standby
+appears after startup. It checks the container's ownership and retries removal
+by exact ID. Without `-state-dir`, only orphans visible in the startup scan
+can be reclaimed after restart.
 
 <Note>
 Changing a template's digest switches new requests to the new digest; the pool

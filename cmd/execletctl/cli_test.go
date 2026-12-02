@@ -5,15 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/ruhuang2001/execlet/internal/daemon"
 	"github.com/ruhuang2001/execlet/internal/daemon/membackend"
+	sandbox "github.com/ruhuang2001/execlet/sandbox-go"
 )
 
 type cliHarness struct {
@@ -35,6 +39,51 @@ type result struct {
 	code   int
 	stdout string
 	stderr string
+}
+
+func TestMCPObservationFailureReturnsLookupIdentity(t *testing.T) {
+	be := membackend.New()
+	be.Programs["once"] = func(context.Context, []string) (string, string, int) { return "observed later", "", 17 }
+	store := daemon.New(be)
+	sb, err := store.Create(t.Context(), daemon.CreateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := daemon.NewHandler(store, "test")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/events") {
+			http.Error(w, "observation unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		upstream.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	client, err := sandbox.NewClient(sandbox.Config{Domain: server.URL, MaxRetries: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := sandboxTools{client: client, cache: t.TempDir()}
+	res, value, err := respond(tools.runTool(t.Context(), runInput{SandboxID: sb.ID, Command: []string{"once"}}))
+	fields, ok := value.(map[string]string)
+	if err != nil || !res.IsError || !ok || fields["execution_id"] == "" || fields["code"] != "observation_failed" {
+		t.Fatalf("MCP observation failure: result=%+v fields=%v err=%v", res, value, err)
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(text, fields["execution_id"]) || !strings.Contains(text, "unconfirmed") || !strings.Contains(text, "get_execution") {
+		t.Fatalf("text-only client cannot recover: %q", text)
+	}
+	lookup := getInput{SandboxID: sb.ID, ExecutionID: fields["execution_id"]}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out, err := tools.getTool(ctx, lookup)
+	for err == nil && out.value.(map[string]any)["state"] == "running" {
+		time.Sleep(time.Millisecond)
+		out, err = tools.getTool(ctx, lookup)
+	}
+	history, listErr := store.ListExecutions(sb.ID)
+	if err != nil || listErr != nil || len(history) != 1 || !strings.Contains(out.summary, "exit 17") || !strings.Contains(out.summary, "observed later") {
+		t.Fatalf("lookup: %s history=%v errors=%v/%v", out.summary, history, err, listErr)
+	}
 }
 
 func (h *cliHarness) invoke(args ...string) result {

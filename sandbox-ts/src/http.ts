@@ -1,6 +1,12 @@
 import { checkSignal, canceled, SandboxError, statusError, transportError } from './errors.js';
 import type { ClientConfig } from './types.js';
 
+export interface StartAttempts {
+  readonly sandboxID: string;
+  dispatched: boolean;
+  retainedError?: SandboxError;
+}
+
 export function backoff(attempt: number): number {
   const cap = Math.min(2000, 200 * 2 ** Math.min(attempt, 4));
   return cap / 2 + Math.random() * cap / 2;
@@ -63,9 +69,13 @@ export class Transport {
     this.fetcher = fetcher.bind(globalThis);
   }
 
-  async open(path: string, init: RequestInit): Promise<Response> {
+  async open(path: string, init: RequestInit, start?: StartAttempts): Promise<Response> {
     const headers = new Headers(init.headers);
     if (this.apiKey) headers.set('Authorization', 'Bearer ' + this.apiKey);
+    if (start) {
+      checkSignal(init.signal ?? undefined);
+      start.dispatched = true;
+    }
     return this.fetcher(this.domain + path, { ...init, headers, redirect: 'error' });
   }
 
@@ -84,7 +94,8 @@ export class Transport {
     path: string,
     repeatable: boolean | '503-only',
     signal?: AbortSignal,
-    body?: string | Uint8Array
+    body?: string | Uint8Array,
+    start?: StartAttempts
   ): Promise<{ status: number; bytes: Uint8Array }> {
     for (let attempt = 0; ; attempt++) {
       checkSignal(signal);
@@ -97,11 +108,12 @@ export class Transport {
           init.body = typeof body === 'string' ? body : new Uint8Array(body);
           init.headers = { 'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream' };
         }
-        const response = await this.open(path, init);
+        const response = await this.open(path, init, start);
         after = retryAfter(response.headers.get('Retry-After'));
         const bytes = new Uint8Array(await response.arrayBuffer());
         if (response.ok) return { status: response.status, bytes };
-        error = statusError(response.status, new TextDecoder().decode(bytes));
+        error = statusError(response.status, new TextDecoder().decode(bytes), start?.sandboxID);
+        if (start && error.execution) start.retainedError ??= error;
       } catch (cause) {
         if (signal?.aborted) throw canceled(signal);
         error = transportError(cause);
@@ -113,13 +125,13 @@ export class Transport {
   }
 
   async json<T>(method: string, path: string, repeatable: boolean, signal?: AbortSignal,
-    body?: unknown): Promise<T> {
+    body?: unknown, start?: StartAttempts): Promise<T> {
     let encoded: string | undefined;
     if (body !== undefined) {
       try { encoded = JSON.stringify(body); }
       catch (cause) { throw new SandboxError('invalid_request', 'sandbox: cannot encode request', { cause }); }
     }
-    const bytes = await this.request(method, path, repeatable, signal, encoded);
+    const { bytes } = await this.requestStatus(method, path, repeatable, signal, encoded, start);
     return decodeJSON<T>(bytes);
   }
 }

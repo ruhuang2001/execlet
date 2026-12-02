@@ -191,14 +191,14 @@ executionOutcome(snapshot) converts a terminal snapshot, rejecting nonterminal
 ones with invalid_state. An exhaustive strict switch is shown above.
 
 SandboxError covers API, transport, protocol, callback and cancellation failures.
-Inspect code, statusCode (zero for client failures), cause, execution (a full
-snapshot or just IDs), idempotencyKey and the retryable boolean getter. Retryable
-classifies a failure; it does not authorize retrying unsafe operations like
-creation. API codes, including future ones, are preserved. Plain-text HTTP
-errors use http_error.
+Inspect `code`, `statusCode` (zero for client failures), `cause`, `execution` (a
+snapshot or just IDs), `idempotencyKey` and `resumeOffset` (PTY gaps only).
+The `retryable` getter classifies a failure; it does not authorize retrying
+unsafe operations like creation. API codes, including future ones, are preserved.
+Plain-text HTTP errors use `http_error`.
 
 Client codes: invalid_config, invalid_request, decode (invalid JSON), transport,
-stream (invalid SSE/protocol), callback, canceled, cancel_unconfirmed and
+stream (invalid SSE/protocol), terminal_gap, callback, canceled, cancel_unconfirmed and
 invalid_state. Protocol/callback failures never retry. Completed timeout/nonzero
 outcomes do not throw; an aborted caller signal does, even after cleanup succeeds.
 
@@ -250,20 +250,30 @@ stop when their signal aborts.
 startExecution copies the request, including its command array and env
 record, and, absent a supplied key, generates 128 random bits as a 32-digit
 hex idempotency key. Retries reuse the key and the complete invocation, including stdin.
-A signal already aborted before starting sends no request.
+If the signal aborts before the first start POST is dispatched, `startExecution`
+rejects with `canceled`. A capability GET may have run, but there is no start POST,
+recovery POST or remote cancellation. This also applies with `cancelRemote: false`.
 
 `startExecution` and both `streamExecution` forms accept `ExecutionOptions`,
-which adds `cancelRemote` to `RequestOptions`. Its default is true. Explicit
-false stops local I/O on abort and reports `wait_timeout` with the start key or
-execution identity, without canceling the remote process. Pass false to both
-start and stream when composing them. The E2B facade uses this opt-in; native
-`exec` and `execStream` keep their existing cancellation behavior.
+which adds `cancelRemote` to `RequestOptions`. Its default is true. After start
+dispatch or during streaming, `cancelRemote: false` stops local I/O on abort
+and reports `wait_timeout` with the start key or execution identity. It does
+not cancel the remote process. Pass false to both start and stream when
+composing them. The E2B facade uses this opt-in; native `exec` and `execStream`
+keep their existing cancellation behavior.
 
-An aborted in-flight start triggers a fresh five-second deadline: repeat the
-start with the same key, verify the sandbox and execution ID, then cancel it. Unconfirmed
-recovery returns cancel_unconfirmed with idempotencyKey and any known snapshot
-or IDs, allowing later reconciliation. Keys expire with server retention; do
-not replay an ancient key as if it were permanent.
+By default, an abort after a possibly accepted start triggers a fresh five-second
+deadline: repeat the start with the same key, verify the sandbox and execution ID,
+then cancel it. Unconfirmed recovery returns `cancel_unconfirmed` with
+`idempotencyKey` and any known snapshot or IDs, allowing later reconciliation.
+Keys expire with server retention; do not replay an ancient key as if it were permanent.
+
+If the daemon returns HTTP 502 identifying a retained execution, or a 503
+identifying an accepted execution whose identity was not persisted, and a
+same-key retry fails or names a different execution, the SDK preserves the original `code`, `statusCode` and
+`message`, with `execution: { id, sandbox_id }` and the actual `idempotencyKey`.
+It reads `execution_id` or the older `retained execution <id>` message. Query that
+execution rather than starting again with a new key. A first-response 409 remains a 409.
 
 Aborting an active stream starts cancellation with a fresh five-second deadline,
 even while an iterator is suspended after an event or an async callback waits.
@@ -295,6 +305,17 @@ acknowledgements. `@execlet/sdk/e2b` exports `CommandHandle` for background
 run/connect/wait/disconnect/kill; see the [package examples](../sandbox-ts/README.md)
 and [contract](e2b-background-commands.md). Native graceful cancellation and
 seconds-based deadlines are unchanged.
+
+If an E2B `commands.run` start reply lacks a valid PID, `start_unconfirmed`
+carries the actual `idempotencyKey` and any returned `executionId`; it does not
+return a handle. A same-key start replay already marked `output_truncated` keeps
+the returned `stdout` and `stderr` on the handle and its `wait()` error, without
+replaying callbacks. A fresh `commands.connect(pid)` never includes output from
+before its attach boundary, even on a truncation error.
+
+E2B `files.write` encodes strings as UTF-8, including a leading U+FEFF (bytes
+`EF BB BF`). It rejects unpaired UTF-16 surrogates before upload rather than
+silently writing replacement characters. `Uint8Array` writes are byte-for-byte.
 
 Unknown response fields are retained and response enum strings remain open.
 Additive resource fields can be absent; the client does not substitute defaults
@@ -331,11 +352,36 @@ scenarios cover ambiguous starts and nonterminal cancel responses.
 
 The runner records requests, IDs, event content/hashes, results, build/daemon
 logs and scoped container cleanup. See the [failure models](testing/README.md).
-Faults wrap real server responses; there is no fake-only
-unit suite. Package validation installs the tarball, compiles a strict consumer
-and exercises a browser bundle without Node globals against the real daemon.
+Package validation installs the tarball, compiles a strict consumer and runs the
+public regression tests from that consumer. It also exercises a browser bundle
+without Node globals against the real daemon.
+
+To run just the installed public regression cases (no daemon or Docker needed),
+start in `sandbox-ts/` after `npm ci`:
+
+~~~sh
+out=$(mktemp -d)
+npm pack --pack-destination "$out"
+mkdir "$out/consumer"
+npm install --prefix "$out/consumer" --ignore-scripts --no-audit --no-fund "$out"/execlet-sdk-*.tgz
+cp tests/*.test.mjs "$out/consumer/"
+(cd "$out/consumer" && node --test ./*.test.mjs)
+~~~
 
 ### Terminal, metadata and purge operations
 
 `statFile(sandboxID, path)` checks `files.stat.v1` and returns the observed entry. A legacy 204 write returns `undefined`.
-`openTerminal(sandboxID, {rows, cols, command, cwd, signal})` returns the terminal ID. Use `terminalInput`, `resizeTerminal`, `streamTerminal` and `closeTerminal` with that ID. `streamTerminal` yields Uint8Array chunks and supports an initial byte offset. Terminal methods check `terminals.v1`. `destroySandbox(sandboxID)` checks `sandbox.purge.v1` and removes retained records.
+`destroySandbox(sandboxID)` checks `sandbox.purge.v1` and removes retained records.
+
+`openTerminal(sandboxID, {rows, cols, command, cwd, signal})` returns the terminal ID.
+Use `terminalInput`, `resizeTerminal`, `streamTerminal` and `closeTerminal` with
+that ID. Terminal methods check `terminals.v1`.
+
+`streamTerminal(sandboxID, id, { offset })` yields `Uint8Array` chunks. If the
+reader falls behind the retention window, iteration throws `SandboxError` with
+`code === 'terminal_gap'` **before** yielding the affected frame. Bytes already
+yielded are valid. `error.resumeOffset` is the absolute offset of the first
+retained byte, not the frame's end or a command event ID. To skip the lost bytes,
+start a new `streamTerminal` with `{ offset: error.resumeOffset }` after checking
+the field is defined. This delivers the retained frame once, unless the window
+has advanced again. There is no automatic gap skipping.

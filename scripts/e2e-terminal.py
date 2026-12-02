@@ -75,6 +75,18 @@ def main():
             )
             output = second.stdout.decode()
             assert "state=forty_/tmp" in output and "39 93" in output, output
+            retained = (1 << 20) + 1
+            bulk = 2 << 20
+            suffix = b"END-OF-REPLAY"
+            overflow = request("POST", "/v1/sandboxes/" + sid + "/terminals", {"command": [
+                "sh", "-ec", f"head -c {bulk} /dev/zero | tr '\\000' x; printf {suffix.decode()}; touch /tmp/replay-ready",
+            ]})["terminal_id"]
+            subprocess.run(["docker", "exec", "execlet-" + sid, "sh", "-ec",
+                            "until test -e /tmp/replay-ready; do sleep .02; done"], check=True, timeout=15)
+            replay = session(shell + [overflow], b"")
+            assert replay.stdout == b"x" * (retained - len(suffix)) + suffix, len(replay.stdout)
+            offset = bulk + len(suffix) - retained
+            assert f"terminal output lost; resuming at byte {offset}".encode() in replay.stderr, replay.stderr
             next_terminal = request(
                 "POST", "/v1/sandboxes/" + sid + "/terminals", {"command": ["/bin/sh"]}
             )["terminal_id"]
@@ -124,6 +136,8 @@ def main():
             report = dict(
                 terminal_id=tid,
                 output=output,
+                resumed_byte_offset=offset,
+                retained_terminal_bytes=len(replay.stdout),
                 process_cleaned=True,
                 protected=sb["protected"],
             )

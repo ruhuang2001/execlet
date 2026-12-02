@@ -1,6 +1,6 @@
 import { readFrames } from './sse.js';
 import { checkSignal, SandboxError, statusError, transportError } from './errors.js';
-import { decodeJSON, sleep, Transport } from './http.js';
+import { decodeJSON, sleep, Transport, type StartAttempts } from './http.js';
 import { consume, streamEvents } from './stream.js';
 import type {
   FileEntry, FileList, ListFilesOptions, ClientConfig, CompletedExecution, CreateSandboxRequest, Event, EventHandler,
@@ -41,7 +41,11 @@ function executionPath(sandboxID: string, executionID: string): string {
   return sandboxPath(sandboxID) + '/executions/' + encodeURIComponent(executionID);
 }
 
-function newKey(): string {
+interface KeyedStart extends StartAttempts {
+  readonly request: ExecuteRequest & { idempotency_key: string };
+}
+
+export function newIdempotencyKey(): string {
   try {
     const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
     return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -197,7 +201,8 @@ export class Client {
   }
 
   async startExecution(sandboxID: string, request: ExecuteRequest, options: ExecutionOptions = {}): Promise<Execution> {
-    checkSignal(options.signal);
+    const { signal, cancelRemote } = options;
+    checkSignal(signal);
     if (!Array.isArray(request.command) || request.command.length === 0 || request.command.some(arg => typeof arg !== 'string')) {
       throw new SandboxError('invalid_request', 'sandbox: command must be a nonempty string array');
     }
@@ -206,39 +211,53 @@ export class Client {
          request.timeout_seconds !== undefined)) {
       throw new SandboxError('invalid_request', 'sandbox: timeout_ms must be a nonnegative integer within the server duration range, exclusive with timeout_seconds');
     }
-    const keyed: ExecuteRequest = {
+    const keyed = {
       ...request, command: [...request.command], ...(request.env ? { env: { ...request.env } } : {}),
-      idempotency_key: request.idempotency_key || newKey(),
+      idempotency_key: request.idempotency_key || newIdempotencyKey(),
     };
     const required = [];
     if ((keyed.env && Object.keys(keyed.env).length) || keyed.cwd) required.push('execution.env-cwd.v1');
     if (keyed.output_tail) required.push('execution.output-tail.v1');
     if (keyed.stdin) required.push('execution.stdin.v1');
     if (keyed.timeout_ms !== undefined) required.push('e2b.background.v1');
-    await this.requireCapabilities(required, options);
+    const start: KeyedStart = { sandboxID, request: keyed, dispatched: false };
     try {
-      return await this.start(sandboxID, keyed, options.signal);
+      await this.requireCapabilities(required, options);
+      return await this.start(start, signal);
     } catch (cause) {
-      if (!options.signal?.aborted) {
+      if (!start.dispatched) {
+        checkSignal(signal);
+        throw cause;
+      }
+      if (!signal?.aborted) {
         if (cause instanceof SandboxError) {
           throw new SandboxError(cause.code, cause.message, {
-            statusCode: cause.statusCode, cause, idempotencyKey: keyed.idempotency_key!,
+            statusCode: cause.statusCode, cause, idempotencyKey: keyed.idempotency_key,
             ...(cause.execution ? { execution: cause.execution } : {}),
           });
         }
         throw cause;
       }
-      if (options.cancelRemote === false) {
+      const execution = start.retainedError?.execution;
+      if (cancelRemote === false) {
         throw new SandboxError('wait_timeout', 'stopped waiting; remote start may have been accepted', {
-          cause, idempotencyKey: keyed.idempotency_key!,
+          cause, idempotencyKey: keyed.idempotency_key, ...(execution ? { execution } : {}),
         });
       }
-      throw await this.recover(sandboxID, undefined, options.signal.reason, keyed);
+      throw await this.recover(sandboxID, execution?.id, signal.reason, start);
     }
   }
 
-  private start(sandboxID: string, request: ExecuteRequest, signal?: AbortSignal): Promise<Execution> {
-    return this.transport.json('POST', sandboxPath(sandboxID) + '/executions', true, signal, request);
+  private async start(start: KeyedStart, signal?: AbortSignal): Promise<Execution> {
+    let execution: Execution;
+    try {
+      execution = await this.transport.json<Execution>('POST', sandboxPath(start.sandboxID) + '/executions', true, signal, start.request, start);
+    } catch (cause) {
+      throw start.retainedError ?? cause;
+    }
+    const retained = start.retainedError;
+    if (retained && (execution?.id !== retained.execution?.id || execution?.sandbox_id !== start.sandboxID)) throw retained;
+    return execution;
   }
 
   getExecution(sandboxID: string, executionID: string, options: RequestOptions = {}): Promise<Execution> {
@@ -400,10 +419,18 @@ export class Client {
         const next = Number(frame.id);
         if (!Number.isSafeInteger(next) || next <= 0) throw new SandboxError('stream', 'invalid terminal offset');
         if (next <= offset) continue;
-        const payload = decodeJSON<{ data: string }>(new TextEncoder().encode(frame.data));
-        if (typeof payload?.data !== 'string') throw new SandboxError('stream', 'invalid terminal output');
+        const payload = decodeJSON<{ data: string; truncated?: boolean }>(new TextEncoder().encode(frame.data));
+        if (typeof payload?.data !== 'string' || (payload.truncated !== undefined && typeof payload.truncated !== 'boolean')) {
+          throw new SandboxError('stream', 'invalid terminal output');
+        }
+        const bytes = Uint8Array.from(atob(payload.data), c => c.charCodeAt(0));
+        if (payload.truncated) {
+          const resumeOffset = next - bytes.length;
+          if (resumeOffset <= offset || !bytes.length) throw new SandboxError('stream', 'invalid terminal gap');
+          throw new SandboxError('terminal_gap', 'terminal output before byte ' + resumeOffset + ' was lost', { resumeOffset });
+        }
         offset = next;
-        yield Uint8Array.from(atob(payload.data), (c) => c.charCodeAt(0));
+        yield bytes;
       }
       throw new SandboxError('transport', 'terminal stream closed without a closed event');
     } catch (error) {
@@ -453,15 +480,15 @@ export class Client {
   }
 
   private async recover(sandboxID: string, executionID: string | undefined, cause: unknown,
-    request?: ExecuteRequest): Promise<SandboxError> {
+    start?: KeyedStart): Promise<SandboxError> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     let execution: Execution | Pick<Execution, 'id' | 'sandbox_id'> | undefined = executionID === undefined ?
       undefined : { id: executionID, sandbox_id: sandboxID };
-    const key = request?.idempotency_key;
+    const key = start?.request.idempotency_key;
     try {
-      if (request) {
-        const recovered = await this.start(sandboxID, request, controller.signal);
+      if (start) {
+        const recovered = await this.start(start, controller.signal);
         if (typeof recovered?.id !== 'string' || !recovered.id || recovered.sandbox_id !== sandboxID) {
           throw new Error('recovered start did not confirm execution identity');
         }
@@ -489,6 +516,7 @@ export class Client {
         execution, cause, ...(key ? { idempotencyKey: key } : {}),
       });
     } catch (recoveryCause) {
+      execution ??= start?.retainedError?.execution;
       return new SandboxError('cancel_unconfirmed', 'sandbox: could not confirm remote execution stopped', {
         cause: recoveryCause, ...(execution ? { execution } : {}), ...(key ? { idempotencyKey: key } : {}),
       });

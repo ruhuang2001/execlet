@@ -234,6 +234,7 @@ class Suite:
         assert self.file(writable, "new", b"space released")["size"] == 14
         self.request("DELETE", writable, 200)
 
+        self.check_preparing_crash(a, a_data)
         for crash in (False, True):
             self.check_delayed_create(a, crash)
             reused = self.attach(a)
@@ -267,9 +268,76 @@ class Suite:
                                    "directory_exists_after": image.parent.exists(),
                                    "loop_before": device, "backing_identity": identity, "loop_attached_after": still_attached}
         reused = self.new_volume()
-        self.request("DELETE", "/v1/volumes/" + reused["id"], 204)
-        self.request("DELETE", "/v1/volumes/" + replacement["id"], 204)
+        self.check_remounted_volumes(reused, replacement)
         assert self.request("GET", "/v1/volumes", 200) == {"volumes": []}
+
+    def check_preparing_crash(self, volume, data):
+        from local import DockerFault
+
+        self.stop()
+        proxy = DockerFault(self.work / "docker.sock")
+        try:
+            self.start(proxy=proxy)
+            with proxy.lock:
+                proxy.hold_image_inspect = True
+            request = {**self.spec, "mounts": [{"volume_id": volume["id"], "path": PATH}]}
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                pending = workers.submit(self.request, "POST", "/v1/sandboxes", 201, request)
+                try:
+                    assert proxy.image_inspect_waiting.wait(10), "create did not enter image inspection"
+                    self.request("DELETE", "/v1/volumes/" + volume["id"], 409, code="volume_in_use")
+                finally:
+                    self.stop(crash=True)
+                    proxy.release_image_inspect.set()
+                try:
+                    pending.result(timeout=5)
+                except (OSError, HTTPException):
+                    pass
+                else:
+                    raise AssertionError("create completed before dispatch")
+            with proxy.lock:
+                assert not any("/containers/create?" in r for r in proxy.requests), proxy.requests
+        finally:
+            proxy.close()
+        self.start()
+        reused = self.attach(volume)
+        assert self.file(reused, "same") == data
+        self.request("DELETE", reused, 200)
+        self.evidence["checks"]["crash_during_image_inspection"] = {
+            "docker_creates": 0, "volume": volume["id"], "reused_sha256": hashlib.sha256(data).hexdigest()}
+
+    def check_remounted_volumes(self, wrong, correct):
+        check = self.evidence["checks"]
+        for volume in (wrong, correct):
+            mount = self.state / "volumes" / volume["id"] / "data"
+            shell("mount", "-o", "remount,ro", mount)
+            assert os.statvfs(mount).f_flag & os.ST_RDONLY
+        self.stop(crash=True)
+        self.start()
+        for read_only in (False, True):
+            mount = {"volume_id": correct["id"], "path": PATH, "read_only": read_only}
+            self.request("POST", "/v1/sandboxes", 503, dict(self.spec, mounts=[mount]), code="unavailable")
+        self.request("DELETE", "/v1/volumes/" + correct["id"], 204)
+        assert not (self.state / "volumes" / correct["id"]).exists()
+        check["host_read_only_delete"] = {"volume": correct["id"], "new_ro_and_rw_binds_denied": True}
+
+        directory = self.state / "volumes" / wrong["id"]
+        image, original = directory / "disk.img", directory / "original.img"
+        image.rename(original)
+        try:
+            image.touch(mode=0o600)
+            with image.open("r+b") as f:
+                f.truncate(SIZE)
+            assert image.stat().st_ino != original.stat().st_ino
+            check["host_read_only_wrong_backing"] = self.request(
+                "DELETE", "/v1/volumes/" + wrong["id"], 503, code="unavailable")
+            assert os.path.ismount(directory / "data") and image.exists()
+        finally:
+            original.replace(image)
+        self.stop(crash=True)
+        self.start()
+        self.request("GET", "/v1/volumes/" + wrong["id"], 404, code="not_found")
+        assert not directory.exists()
 
     def check_delayed_create(self, volume, crash):
         from local import DockerFault

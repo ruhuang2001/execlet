@@ -59,6 +59,8 @@ DeleteVolume(ctx, volumeID) error
 
 StartExecution(ctx, sandboxID, ExecuteRequest) (*Execution, error)
 StreamExecution(ctx, sandboxID, executionID, onEvent func(Event) error) (*Execution, error)
+ObserveExecution(ctx context.Context, sandboxID, executionID string) (*Execution, error)
+ObserveExecutionFrom(ctx context.Context, sandboxID, executionID string, lastEventID uint64, onEvent func(Event) error) (*Execution, error)
 GetExecution(ctx, sandboxID, executionID) (*Execution, error)
 ListExecutions(ctx, sandboxID) ([]*Execution, error)
 CancelExecution(ctx, sandboxID, executionID) (*Execution, error)
@@ -78,6 +80,9 @@ ReadFile(ctx, sandboxID, path string) ([]byte, error)
 WriteFile(ctx, sandboxID, path string, data []byte) error
 WriteFileInfo(ctx, sandboxID, path string, data []byte) (*FileEntry, error)
 StatFile(ctx, sandboxID, path string) (*FileEntry, error)
+
+TerminalInput(ctx context.Context, sandboxID, terminalID string, data []byte) error
+StreamTerminal(ctx context.Context, sandboxID, terminalID string, offset uint64, output io.Writer) error
 ```
 
 Optional request fields use pointers (`*int`, `*int64`, `*string`, or `*Action`)
@@ -197,6 +202,17 @@ ambiguous upload. Only relative link targets without `..` are accepted; hard lin
 target an earlier regular member. See the [tar contract](api.md#tar-transfer) for
 validation and transfer limits.
 
+## Terminal output
+
+`StreamTerminal` writes raw PTY bytes to its `io.Writer`. If the requested byte
+offset has fallen behind the retained window, the method returns a `*sandbox.Error`
+with `Code == "terminal_gap"` **before writing any bytes from that frame**. Earlier
+frames have already been written. `ResumeOffset` is the absolute start of the
+retained data, not the gap size or the end of the frame. To continue, pass that
+offset to `StreamTerminal` with the same writer. The missing bytes cannot be
+recovered; the retained bytes will not be duplicated. Closing the stream does
+not close the terminal.
+
 ## Errors
 
 ```go
@@ -206,6 +222,7 @@ type Error struct {
     Message        string
     Execution      *Execution
     IdempotencyKey string
+    ResumeOffset   uint64
     Cause          error
 }
 func (e *Error) Error() string
@@ -234,6 +251,7 @@ var (
 | `canceled` | The command was canceled, the request was canceled before dispatch, or automatic cleanup confirmed remote termination after local cancellation. |
 | `cancel_unconfirmed` | Cleanup could not confirm that the execution stopped. During start recovery, `Error.IdempotencyKey` identifies the request for follow-up. |
 | `callback`, `transport`, `stream` | An event handler failed, an HTTP exchange failed, or the event stream could not be consumed. |
+| `terminal_gap` | PTY output was lost. Pass `Error.ResumeOffset` to `StreamTerminal` to read the retained suffix. |
 
 The sentinels are mutually exclusive. An execution matches the sentinel for its termination reason and nothing else; `ErrNonZeroExit` therefore means the command exited on its own with a non-zero status, never an OOM kill, timeout, cancellation, or eviction that also happened to report a non-zero code. `ErrTimeout` does not distinguish the two deadlines that produce it: an execution timeout normally leaves the sandbox running, while a lifetime timeout with action `kill` removes it, so inspect the `Sandbox` when that difference matters.
 
@@ -243,6 +261,7 @@ The sentinels are mutually exclusive. An execution matches the sentinel for its 
 
 - Retry candidates: transport errors before a complete response, truncated response bodies, and status 429, 500, 502, 503, 504.
 - Only requests that are safe to repeat are retried: `GET`, `DELETE`, `PUT` (ordinary files, excluding archives), pause, resume, cancel, and execution starts carrying an idempotency key. `POST /v1/sandboxes` is attempted exactly once.
+- `WriteArchive` and `TerminalInput` do not follow redirects, even with a custom `Config.HTTPClient`: a 303 is not a write acknowledgement, and a 307 must not resend the bytes.
 - `DeleteVolume` retries only an explicit HTTP 503. On a lost response it returns a transport error without replaying. To reconcile, explicitly repeat the delete: `204` confirms cleanup; `404` means the ID is absent. `GetVolume` only sees ready volumes.
 - Backoff cap: `min(2s, 200ms * 2^attempt)`. The delay is sampled uniformly from half the cap to the cap. For ordinary requests, a positive integer `Retry-After` value in seconds overrides the delay; zero, HTTP-date values, and invalid values use the calculated backoff.
 - Retries stop as soon as the context is done.
@@ -250,9 +269,19 @@ The sentinels are mutually exclusive. An execution matches the sentinel for its 
 ## Starting an execution
 
 1. If `ExecuteRequest.IdempotencyKey` is empty, generate 128 random bits, hex-encoded.
-2. If the context is already done, return its error without sending anything.
-3. Send the start request, retrying as above with the same key.
-4. If the context ends while the start is in flight, the SDK cannot know whether the server accepted it. Using a fresh context with a 5-second deadline, it repeats the start with the same key (the server returns the existing execution, or creates one if the original request was never accepted), validates the returned sandbox identity, then cancels that execution. Only a matching, confirmed terminal response yields `ErrCanceled` with the Execution. A failed or unconfirmed recovery returns `ErrCancelUnconfirmed` with `IdempotencyKey` and the original identity when known. It never switches keys.
+2. If the context ends before the first start is dispatched, return a cancellation error without sending a start or a remote cancel. This includes capability discovery and waiting for the standard HTTP transport to acquire its first connection. A custom `RoundTripper` may not expose connection progress: once it takes the request, assume the start may have reached the server.
+3. Send the start request, retrying as above with the same key. A failure after dispatch carries the key actually sent in `Error.IdempotencyKey`, including when retries run out.
+4. If the context ends during an ambiguous start or its retry backoff, repeat the start with the same key under a fresh 5-second deadline. The server returns the existing execution, or creates one if the original request was never accepted. After checking the returned identity, the SDK sends one cancel and polls a `running` acknowledgement. Only a matching, confirmed terminal result yields `ErrCanceled` with the Execution. Failed recovery returns `ErrCancelUnconfirmed` with the key and any known identity.
+
+If a start returns `502 backend_error` identifying a retained execution and a
+same-key retry fails (for example, `409 invalid_state` after sandbox retirement),
+the SDK returns the first identity-bearing 502, not the later rejection. It reads
+`execution_id` when present and also recognizes the older `retained execution <id>`
+message. `Error.Execution` then carries the sandbox and execution IDs, **not a
+terminal outcome**. Use those IDs with `GetExecution` rather than starting the
+command with a new key. The same rule applies to a `503 unavailable` that
+identifies an accepted execution whose identity could not be persisted. A 409
+without a preceding identity-bearing error remains a 409.
 
 Reusing a retained key with the same command, environment, directory, and stdin
 returns the original execution.
@@ -263,12 +292,19 @@ new key to start a new execution with a different timeout.
 
 `ObserveExecution(ctx, sandboxID, executionID)` watches the SSE stream for completion. Expiration or cancellation of its context closes local observation and leaves the remote command available to inspect or cancel.
 
+For a running `AttachCommand` result `a`, use
+`ObserveExecutionFrom(ctx, a.Execution.SandboxID, a.Execution.ID, a.LastEventID, onEvent)`.
+The first GET uses the supplied watermark; callbacks receive only later events.
+Zero starts replay from the beginning. Like `ObserveExecution`, this is local-only
+observation. If the attachment is already completed, use its `Execution` instead:
+there is no event after its final watermark.
+
 - `StreamExecution` connects to the event endpoint and calls `onEvent` for `stdout`, `stderr`, `truncated`, and `complete`, in order, each exactly once.
-- On disconnect it reconnects with `Last-Event-ID` set to the last delivered ID and drops any event with an ID not greater than it.
+- On disconnect it discards any frame without a terminating blank line and reconnects with `Last-Event-ID` set to the last delivered ID. It drops IDs at or below that cursor. A delimited frame with malformed JSON or an invalid ID is a `stream` error, not a retry.
 - Reconnect attempts use the retry backoff. The current implementation allows up to `MaxRetries` reconnects during one `StreamExecution` call; receiving output does not reset this budget.
 - It returns the Execution from the `complete` event. `StreamExecution` does not turn a nonzero exit or termination reason into an outcome error; `Exec` and `ExecStream` do that.
 - If `onEvent` returns any error, including a typed or wrapped `*sandbox.Error`, the SDK closes the stream and returns `Error{Code: "callback"}` wrapping it. `errors.Is` can still match the original error. It never reconnects or cancels remote work, even when the callback also ends the local context. Call `CancelExecution` explicitly when the command itself should stop.
-- If the caller's context ends without a callback failure, the SDK sends one cancel under a fresh 5-second deadline. As in start recovery, a matching `running` acknowledgement triggers only `GetExecution` polling within the remaining budget, never another cancel or kill. Both IDs must match on every snapshot. Only `completed` with a recognized reason other than `unknown` (`exited` also requires an exit code) yields `ErrCanceled`; otherwise the result is `ErrCancelUnconfirmed` carrying the requested IDs.
+- If the caller's `StreamExecution` context ends without a callback failure, the SDK sends one cancel under a fresh 5-second deadline. As in start recovery, a matching `running` acknowledgement triggers only `GetExecution` polling within the remaining budget, never another cancel or kill. Both IDs must match on every snapshot. Only `completed` with a recognized reason other than `unknown` (`exited` also requires an exit code) yields `ErrCanceled`; otherwise the result is `ErrCancelUnconfirmed` carrying the requested IDs.
 - Ending a stream for any other reason never cancels the execution.
 
 Automatic cleanup reports local cancellation even when the command won the

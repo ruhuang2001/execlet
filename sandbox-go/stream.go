@@ -15,22 +15,25 @@ import (
 )
 
 func (c *Client) StreamExecution(ctx context.Context, sandboxID, executionID string, onEvent func(Event) error) (*Execution, error) {
-	return c.streamExecution(ctx, sandboxID, executionID, onEvent, true)
+	return c.streamExecution(ctx, sandboxID, executionID, 0, onEvent, true)
 }
 
 func (c *Client) ObserveExecution(ctx context.Context, sandboxID, executionID string) (*Execution, error) {
-	return c.streamExecution(ctx, sandboxID, executionID, nil, false)
+	return c.ObserveExecutionFrom(ctx, sandboxID, executionID, 0, nil)
 }
 
-func (c *Client) streamExecution(ctx context.Context, sandboxID, executionID string, onEvent func(Event) error, cancelRemote bool) (*Execution, error) {
+func (c *Client) ObserveExecutionFrom(ctx context.Context, sandboxID, executionID string, lastEventID uint64, onEvent func(Event) error) (*Execution, error) {
+	return c.streamExecution(ctx, sandboxID, executionID, lastEventID, onEvent, false)
+}
+
+func (c *Client) streamExecution(ctx context.Context, sandboxID, executionID string, lastID uint64, onEvent func(Event) error, cancelRemote bool) (*Execution, error) {
 	if onEvent == nil {
 		onEvent = func(Event) error { return nil }
 	}
-	lastID := uint64(0)
 	failures := 0
 
 	for {
-		ex, complete, err := c.streamOnce(ctx, sandboxID, executionID, lastID, onEvent, &lastID)
+		ex, complete, err := c.streamOnce(ctx, sandboxID, executionID, &lastID, onEvent)
 		if complete {
 			return ex, nil
 		}
@@ -65,15 +68,15 @@ func (c *Client) streamExecution(ctx context.Context, sandboxID, executionID str
 	}
 }
 
-func (c *Client) streamOnce(ctx context.Context, sandboxID, executionID string, lastID uint64, onEvent func(Event) error, cursor *uint64) (ex *Execution, complete bool, err error) {
+func (c *Client) streamOnce(ctx context.Context, sandboxID, executionID string, cursor *uint64, onEvent func(Event) error) (ex *Execution, complete bool, err error) {
 	url := c.domain + executionPath(sandboxID, executionID) + "/events"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("sandbox: build stream request: %w", err)
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	if lastID > 0 {
-		req.Header.Set("Last-Event-ID", strconv.FormatUint(lastID, 10))
+	if *cursor > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatUint(*cursor, 10))
 	}
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -87,7 +90,7 @@ func (c *Client) streamOnce(ctx context.Context, sandboxID, executionID string, 
 
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, false, statusError(&response{status: resp.StatusCode, body: data})
+		return nil, false, statusError(&response{status: resp.StatusCode, body: data}, nil)
 	}
 
 	reader := newSSEReader(resp.Body)
@@ -105,19 +108,12 @@ func (c *Client) streamOnce(ctx context.Context, sandboxID, executionID string, 
 		if event.ID <= *cursor {
 			continue
 		}
-		*cursor = event.ID
-
-		if event.Type == EventComplete {
-			if event.Execution == nil {
-				return nil, false, &Error{Code: "stream", Message: "sandbox: the complete event carried no execution"}
-			}
-			if err := onEvent(*event); err != nil {
-				return nil, false, callbackError(err)
-			}
-			return event.Execution, true, nil
-		}
-		if err := onEvent(*event); err != nil {
+		if err := onEvent(event.Event); err != nil {
 			return nil, false, callbackError(err)
+		}
+		*cursor = event.ID
+		if event.Type == EventComplete {
+			return event.Execution, true, nil
 		}
 	}
 }
@@ -165,8 +161,11 @@ func statusOf(err error) int {
 
 type sseReader struct {
 	scanner *bufio.Scanner
-	pending *Event
-	atEOF   bool
+}
+
+type sseEvent struct {
+	Event
+	truncated bool
 }
 
 const maxEventBytes = 16 << 20
@@ -177,18 +176,10 @@ func newSSEReader(r io.Reader) *sseReader {
 	return &sseReader{scanner: scanner}
 }
 
-func (r *sseReader) next() (*Event, error) {
-	if r.pending != nil {
-		event := r.pending
-		r.pending = nil
-		r.atEOF = true
-		return event, nil
-	}
-	if r.atEOF {
-		return nil, io.EOF
-	}
+func (r *sseReader) next() (*sseEvent, error) {
 	var (
-		event   Event
+		event   sseEvent
+		idErr   error
 		data    strings.Builder
 		hasData bool
 	)
@@ -196,9 +187,13 @@ func (r *sseReader) next() (*Event, error) {
 		line := r.scanner.Text()
 		switch {
 		case line == "":
+			if idErr != nil {
+				return nil, idErr
+			}
 			if hasData || event.Type != "" {
 				return parseEvent(&event, data.String())
 			}
+			event.ID = 0
 			continue
 		case strings.HasPrefix(line, ":"):
 			continue
@@ -206,7 +201,7 @@ func (r *sseReader) next() (*Event, error) {
 			value := strings.TrimSpace(strings.TrimPrefix(line, "id:"))
 			id, err := strconv.ParseUint(value, 10, 64)
 			if err != nil {
-				return nil, &Error{Code: "stream", Message: "sandbox: event id is not an integer: " + value}
+				idErr = &Error{Code: "stream", Message: "sandbox: event id is not an integer: " + value}
 			}
 			event.ID = id
 		case strings.HasPrefix(line, "event:"):
@@ -222,39 +217,41 @@ func (r *sseReader) next() (*Event, error) {
 	if err := r.scanner.Err(); err != nil {
 		return nil, err
 	}
-	if hasData || event.Type != "" {
-		event, parseErr := parseEvent(&event, data.String())
-		if parseErr != nil {
-			return nil, parseErr
-		}
-		r.pending = event
-		return event, nil
-	}
-	r.atEOF = true
 	return nil, io.EOF
 }
 
-func parseEvent(event *Event, data string) (*Event, error) {
+func parseEvent(event *sseEvent, data string) (*sseEvent, error) {
 	if event.Type == "" {
 		return nil, &Error{Code: "stream", Message: "sandbox: an event carried data but no event type"}
+	}
+	if event.ID == 0 && event.Type != "closed" {
+		return nil, &Error{Code: "stream", Message: "sandbox: missing or zero event id"}
 	}
 	switch event.Type {
 	case EventStdout, EventStderr:
 		var payload struct {
-			Data string `json:"data"`
+			Data      *string `json:"data"`
+			Truncated bool    `json:"truncated"`
 		}
 		if err := json.Unmarshal([]byte(data), &payload); err != nil {
 			return nil, &Error{Code: "stream", Message: "sandbox: could not parse an output event", Cause: err}
 		}
-		event.Data = payload.Data
+		if payload.Data == nil {
+			return nil, &Error{Code: "stream", Message: "sandbox: missing output event data"}
+		}
+		event.Data = *payload.Data
+		event.truncated = payload.Truncated
 	case EventTruncated:
 		var payload struct {
-			LimitBytes int `json:"limit_bytes"`
+			LimitBytes *int `json:"limit_bytes"`
 		}
 		if err := json.Unmarshal([]byte(data), &payload); err != nil {
 			return nil, &Error{Code: "stream", Message: "sandbox: could not parse a truncated event", Cause: err}
 		}
-		event.LimitBytes = payload.LimitBytes
+		if payload.LimitBytes == nil || *payload.LimitBytes < 0 {
+			return nil, &Error{Code: "stream", Message: "sandbox: missing or invalid truncated event limit"}
+		}
+		event.LimitBytes = *payload.LimitBytes
 	case EventComplete:
 		ex, err := parseExecution([]byte(data))
 		if err != nil {
@@ -269,6 +266,9 @@ func parseExecution(data []byte) (*Execution, error) {
 	var ex Execution
 	if err := json.Unmarshal(data, &ex); err != nil {
 		return nil, &Error{Code: "stream", Message: "sandbox: could not parse the complete event", Cause: err}
+	}
+	if ex.ID == "" || ex.State != "completed" {
+		return nil, &Error{Code: "stream", Message: "sandbox: the complete event carried no completed execution"}
 	}
 	return &ex, nil
 }

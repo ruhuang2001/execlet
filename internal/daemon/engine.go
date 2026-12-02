@@ -255,7 +255,7 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 			out := prior.snapshot()
 			sb.mu.Unlock()
 			if prior.timeoutMS != nil && out.PID <= 0 {
-				return Execution{}, false, errorf(CodeBackendError, "managed identity unconfirmed; retained execution %s; do not start with a new key", out.ID)
+				return Execution{}, false, managedIdentityError(out.ID, nil)
 			}
 			return out, false, nil
 		}
@@ -339,7 +339,8 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 	})
 	cancel()
 	startErr := err
-	if err != nil && proc == nil && (CodeOf(err) == CodeInvalidState || CodeOf(err) == CodePayloadTooLarge) && !errors.Is(err, ErrStartUnconfirmed) {
+	knownRejection := errors.Is(err, ErrStartNotSent) || CodeOf(err) == CodeInvalidState || CodeOf(err) == CodePayloadTooLarge
+	if err != nil && proc == nil && knownRejection && !errors.Is(err, ErrStartUnconfirmed) {
 		if ex.forget != nil {
 			if forgetErr := ex.forget(); forgetErr != nil {
 				sb.mu.Unlock()
@@ -349,7 +350,7 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 			delete(sb.idempotency, ex.key)
 		}
 		sb.mu.Unlock()
-		return Execution{}, false, err
+		return Execution{}, false, backendError(err)
 	}
 	if err != nil && proc == nil {
 		if s.journal != nil || req.TimeoutMS != nil || errors.Is(err, ErrStartUnconfirmed) {
@@ -370,7 +371,7 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 			if removeErr != nil {
 				message += "; cleanup unconfirmed: " + removeErr.Error()
 			}
-			return Execution{}, false, &Error{Code: CodeBackendError, Message: message, Err: err}
+			return Execution{}, false, &Error{Code: CodeBackendError, Message: message, ExecutionID: ex.id, Err: err}
 		}
 		sb.mu.Unlock()
 		return Execution{}, false, backendError(err)
@@ -410,12 +411,16 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 	contextLogger(ctx).InfoContext(ctx, "execution started", "sandbox_id", sandboxID, "execution_id", ex.id)
 	go s.run(context.WithoutCancel(ctx), sb, ex)
 	if persistErr != nil {
-		return Execution{}, false, errorf(CodeUnavailable, "accepted execution %s could not persist its identity", ex.id)
+		return Execution{}, false, &Error{Code: CodeUnavailable, Message: "accepted execution " + ex.id + " could not persist its identity", ExecutionID: ex.id, Err: persistErr}
 	}
 	if startErr != nil {
-		return Execution{}, false, errorf(CodeBackendError, "managed identity unconfirmed; retained execution %s; do not start with a new key", ex.id)
+		return Execution{}, false, managedIdentityError(ex.id, startErr)
 	}
 	return out, true, nil
+}
+
+func managedIdentityError(id string, err error) *Error {
+	return &Error{Code: CodeBackendError, Message: "managed identity unconfirmed; retained execution " + id + "; do not start with a new key", ExecutionID: id, Err: err}
 }
 
 func (s *Sandboxes) readOOMBaseline(ctx context.Context, containerID string) (int64, error) {

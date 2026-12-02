@@ -1,4 +1,4 @@
-import { Client } from './client.js';
+import { Client, newIdempotencyKey } from './client.js';
 import { SandboxError as NativeError } from './errors.js';
 import type { Event, Execution, FileEntry, Sandbox as NativeSandbox } from './types.js';
 
@@ -269,12 +269,13 @@ function callbacks(options: CommandConnectOptions): void {
     if (cb !== undefined && typeof cb !== 'function') throw new InvalidArgumentError('output callbacks must be functions');
   }
 }
-function commandIdentity(execution: Execution, sandboxId: string, pid?: number): void {
+function commandIdentity(execution: Execution, sandboxId: string, expected: { pid?: number; idempotencyKey?: string }): void {
   if (!execution || typeof execution.id !== 'string' || !execution.id || execution.sandbox_id !== sandboxId ||
-      !Number.isSafeInteger(execution.pid) || execution.pid! <= 0 || (pid !== undefined && execution.pid !== pid) ||
+      !Number.isSafeInteger(execution.pid) || execution.pid! <= 0 || (expected.pid !== undefined && execution.pid !== expected.pid) ||
       !['running', 'completed'].includes(execution.state)) {
     throw new AdapterError('command start/attach identity was not confirmed; remote work may exist', {
       code: 'start_unconfirmed', ...(execution ? { execution } : {}),
+      ...(expected.idempotencyKey ? { idempotencyKey: expected.idempotencyKey } : {}),
     });
   }
 }
@@ -341,11 +342,12 @@ class Commands {
     let started: Execution;
     try {
       await requireBackground(this.native, wait.signal);
+      const idempotencyKey = newIdempotencyKey();
       started = await this.native.startExecution(this.id, {
         command: ['/bin/bash', '-l', '-c', command], cwd: selected.cwd ?? HOME, timeout_ms: milliseconds,
-        ...(env === undefined ? {} : { env }),
+        idempotency_key: idempotencyKey, ...(env === undefined ? {} : { env }),
       }, { signal: wait.signal, cancelRemote: false });
-      commandIdentity(started, this.id);
+      commandIdentity(started, this.id, { idempotencyKey });
     } catch (error) {
       wait.close();
       throw translate(error);
@@ -364,7 +366,7 @@ class Commands {
     try {
       await requireBackground(this.native, wait.signal);
       const attached = await this.native.resolveCommand(this.id, pid, { signal: wait.signal });
-      commandIdentity(attached?.execution, this.id, pid);
+      commandIdentity(attached?.execution, this.id, { pid });
       if (!Number.isSafeInteger(attached.last_event_id) || attached.last_event_id < 0) {
         throw new AdapterError('server attach watermark was not confirmed', { code: 'incompatible_server', execution: attached.execution });
       }
@@ -383,7 +385,7 @@ class Commands {
       try {
         await requireBackground(this.native, signal);
         const attached = await this.native.resolveCommand(this.id, pid, { signal });
-        commandIdentity(attached?.execution, this.id, pid);
+        commandIdentity(attached?.execution, this.id, { pid });
         executionId = attached.execution.id;
         return (await this.native.killExecution(this.id, executionId, { signal })).signaled;
       } catch (error) {
@@ -419,8 +421,10 @@ class ObservedCommand implements CommandHandle {
     void this.result.catch(() => {});
     clock.signal.addEventListener('abort', this.timeout, { once: true });
     if (clock.signal.aborted) this.timeout();
-    else if (execution.output_truncated) this.fail(this.truncated(execution));
-    else if (attachCursor !== undefined && execution.state === 'completed') this.complete(execution);
+    else if (execution.output_truncated) {
+      if (attachCursor === undefined) this.output = { stdout: execution.stdout ?? '', stderr: execution.stderr ?? '' };
+      this.fail(this.truncated(execution));
+    } else if (attachCursor !== undefined && execution.state === 'completed') this.complete(execution);
     else {
       this.events = native.streamExecution(sandboxId, execution.id, {
         signal: this.controller.signal, cancelRemote: false, lastEventId: attachCursor ?? 0,
@@ -550,10 +554,10 @@ class Files {
     unknown(options);
     const target = guestPath(path);
     if (typeof data !== 'string' && !(data instanceof Uint8Array)) throw new InvalidArgumentError('data must be string or Uint8Array');
-    if (typeof data === 'string' && new TextDecoder().decode(new TextEncoder().encode(data)) !== data) {
+    const payload = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
+    if (typeof data === 'string' && new TextDecoder('utf-8', { ignoreBOM: true }).decode(payload) !== data) {
       throw new InvalidArgumentError('text data must be UTF-8');
     }
-    const payload = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
     if (payload.length > 10 << 20) throw new AdapterError('file exceeds 10 MiB', { code: 'payload_too_large' });
     return request(this.requestTimeout, async signal => {
       const written = await this.call(() => this.native.writeFile(this.id, target, payload, { signal }), signal);

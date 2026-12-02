@@ -4,11 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 )
 
@@ -139,19 +145,22 @@ func TestStartCarriesIdempotencyKey(t *testing.T) {
 	f := newFakeServer(t)
 	var calls atomic.Int32
 	f.setHandler(func(w http.ResponseWriter, _ *http.Request) {
-		if calls.Add(1) == 1 {
+		switch calls.Add(1) {
+		case 1:
 			writeAPIError(w, http.StatusServiceUnavailable, "unavailable", "down")
-			return
+		case 2:
+			writeAPIError(w, http.StatusBadGateway, "backend_error", "start unconfirmed; retained execution exe_1")
+		default:
+			writeJSON(w, http.StatusOK, Execution{ID: "exe_1", SandboxID: "sbx_1", State: "running"})
 		}
-		writeJSON(w, http.StatusCreated, Execution{ID: "exe_1", State: "running"})
 	})
 
 	c := f.client(t, 2)
-	if _, err := c.StartExecution(context.Background(), "sbx_1", ExecuteRequest{Command: []string{"true"}}); err != nil {
-		t.Fatalf("start: %v", err)
+	if ex, err := c.StartExecution(t.Context(), "sbx_1", ExecuteRequest{Command: []string{"true"}}); err != nil || ex == nil || ex.ID != "exe_1" {
+		t.Fatalf("confirmed replay: %+v, %v", ex, err)
 	}
-	if n := f.count(http.MethodPost, "/v1/sandboxes/sbx_1/executions"); n != 2 {
-		t.Fatalf("%d attempts, want 2", n)
+	if n := f.count(http.MethodPost, "/v1/sandboxes/sbx_1/executions"); n != 3 {
+		t.Fatalf("%d attempts, want 3", n)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -165,8 +174,182 @@ func TestStartCarriesIdempotencyKey(t *testing.T) {
 			keys = append(keys, req.IdempotencyKey)
 		}
 	}
-	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+	if len(keys) != 3 || keys[0] == "" || keys[0] != keys[1] || keys[0] != keys[2] {
 		t.Fatalf("idempotency keys = %q, want one non-empty key reused", keys)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestStartCanceledAfterDiscoveryBeforeDispatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var paths []string
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/v1/capabilities":
+			cancel()
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"capabilities":["execution.stdin.v1"]}`))}, nil
+		default:
+			return nil, errors.New("unexpected dispatch")
+		}
+	})
+	c, err := NewClient(Config{Domain: "http://fixture", HTTPClient: &http.Client{Transport: transport}, MaxRetries: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex, err := c.StartExecution(ctx, "s", ExecuteRequest{Command: []string{"cat"}, Stdin: "hi"})
+	if ex != nil || !errors.Is(err, ErrCanceled) || !errors.Is(err, context.Canceled) || !slices.Equal(paths, []string{"/v1/capabilities"}) {
+		t.Fatalf("execution = %+v, err = %v, requests = %v; only discovery should be dispatched", ex, err, paths)
+	}
+}
+
+func TestCanceledFirstDialDoesNotStartDuringRecovery(t *testing.T) {
+	f := newFakeServer(t)
+	c := f.client(t, -1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var dials atomic.Int32
+	transport := c.httpClient.Transport.(*http.Transport)
+	transport.DialContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			cancel()
+			return nil, context.Canceled
+		}
+		return new(net.Dialer).DialContext(dialCtx, network, address)
+	}
+	ex, err := c.StartExecution(ctx, "s", ExecuteRequest{Command: []string{"true"}})
+	if n := f.count(http.MethodPost, "/v1/sandboxes/s/executions"); ex != nil || !errors.Is(err, ErrCanceled) || !errors.Is(err, context.Canceled) || n != 0 {
+		t.Fatalf("canceled while dialing: starts = %d, execution = %+v, error = %v", n, ex, err)
+	}
+}
+
+func TestStartCanceledDuringBackoffConfirmsOnceWithOriginalKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const start = "/v1/sandboxes/s/executions"
+		var keys, paths []string
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			paths = append(paths, r.Method+" "+r.URL.Path)
+			body := `{"id":"e","sandbox_id":"s","state":"running"}`
+			switch r.URL.Path {
+			case start:
+				var req ExecuteRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+				}
+				_ = r.Body.Close()
+				keys = append(keys, req.IdempotencyKey)
+				if len(keys) == 1 {
+					truncated := io.MultiReader(strings.NewReader(`{"id":`), iotest.ErrReader(io.ErrUnexpectedEOF))
+					return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(truncated)}, nil
+				}
+			case start + "/e/cancel":
+			case start + "/e":
+				body = `{"id":"e","sandbox_id":"s","state":"completed","termination_reason":"canceled"}`
+			default:
+				t.Errorf("unexpected request %s", r.URL)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		c, err := NewClient(Config{Domain: "http://fixture", HTTPClient: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ex *Execution
+		done := make(chan struct{})
+		go func() {
+			ex, err = c.StartExecution(ctx, "s", ExecuteRequest{Command: []string{"sleep", "60"}})
+			close(done)
+		}()
+		synctest.Wait()
+		if len(keys) != 1 || keys[0] == "" {
+			t.Fatalf("before cancel: start keys = %q", keys)
+		}
+		cancel()
+		<-done
+		if !errors.Is(err, ErrCanceled) || !errors.Is(err, context.Canceled) || ex == nil || ex.ID != "e" || ex.State != "completed" || ex.TerminationReason == nil || *ex.TerminationReason != ReasonCanceled {
+			t.Errorf("unconfirmed execution: %+v, %v", ex, err)
+		}
+		if !slices.Equal(keys, []string{keys[0], keys[0]}) || !slices.Equal(paths, []string{"POST " + start, "POST " + start, "POST " + start + "/e/cancel", "GET " + start + "/e"}) {
+			t.Fatalf("start keys = %q, requests = %v", keys, paths)
+		}
+	})
+}
+
+func TestStartErrorsPreserveEvidenceAcrossRetries(t *testing.T) {
+	const legacy = "start unconfirmed; sandbox retired; retained execution exe_first; cleanup unconfirmed: unavailable"
+	for _, tc := range []struct {
+		name, message, field, wantID, key string
+		statuses                          []int
+	}{
+		{"legacy", legacy, "", "exe_first", "", []int{502, 409}},
+		{"structured", "start unconfirmed", "exe_wire", "exe_wire", "caller-key", []int{502, 502, 409}},
+		{"persistence unavailable", "accepted but not persisted", "exe_disk", "exe_disk", "", []int{503, 409}},
+		{"initial conflict", "", "", "", "", []int{409}},
+		{"gateway without identity", "upstream unavailable", "", "", "", []int{502, 409}},
+		{"exhausted status", "", "", "", "", []int{503, 503, 503, 503}},
+		{"exhausted transport", "", "", "", "", []int{0, 0, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeServer(t)
+			const path = "/v1/sandboxes/s/executions"
+			f.setHandler(func(w http.ResponseWriter, r *http.Request) {
+				i := f.count(http.MethodPost, path) - 1
+				if i < 0 || i >= len(tc.statuses) {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(400)
+					return
+				}
+				switch tc.statuses[i] {
+				case 502, 503:
+					status := tc.statuses[i]
+					code := "backend_error"
+					if status == 503 {
+						code = "unavailable"
+					}
+					body := map[string]string{"code": code, "message": tc.message}
+					if i != 0 && tc.field != "" {
+						body["execution_id"], body["message"] = "exe_later", "later warning"
+					} else if tc.field != "" {
+						body["execution_id"] = tc.field
+					}
+					writeJSON(w, status, body)
+				case 409:
+					writeAPIError(w, 409, "invalid_state", "sandbox is killed")
+				case 0:
+					panic(http.ErrAbortHandler)
+				}
+			})
+			_, err := f.client(t, 0).StartExecution(t.Context(), "s", ExecuteRequest{Command: []string{"true"}, IdempotencyKey: tc.key})
+			e, ok := errors.AsType[*Error](err)
+			if !ok || e.IdempotencyKey == "" || (tc.key != "" && e.IdempotencyKey != tc.key) {
+				t.Fatalf("missing start key: %+v", e)
+			}
+			if tc.wantID != "" {
+				wantCode := map[int]string{502: "backend_error", 503: "unavailable"}[tc.statuses[0]]
+				if e.StatusCode != tc.statuses[0] || e.Code != wantCode || e.Message != tc.message || e.Execution == nil || e.Execution.ID != tc.wantID || e.Execution.SandboxID != "s" || errors.Is(err, ErrInvalidState) {
+					t.Fatalf("lost first retained identity: error = %+v, execution = %+v", *e, e.Execution)
+				}
+			} else if e.StatusCode != tc.statuses[len(tc.statuses)-1] || e.Execution != nil || (e.StatusCode == 409 && !errors.Is(err, ErrInvalidState)) {
+				t.Fatalf("unexpected start error: %+v", *e)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.requests) != len(tc.statuses) {
+				t.Fatalf("requests = %d, want %d", len(f.requests), len(tc.statuses))
+			}
+			for _, r := range f.requests {
+				var sent ExecuteRequest
+				if err := json.Unmarshal(r.body, &sent); err != nil || sent.IdempotencyKey != e.IdempotencyKey {
+					t.Fatalf("sent key = %q, reported key = %q, decode = %v", sent.IdempotencyKey, e.IdempotencyKey, err)
+				}
+			}
+		})
 	}
 }
 
@@ -325,6 +508,49 @@ func TestFilesRoundTrip(t *testing.T) {
 	}
 	if string(data) != "stored" {
 		t.Errorf("read %q, want stored", data)
+	}
+}
+
+func TestArchiveAndTerminalWritesRejectRedirects(t *testing.T) {
+	for _, status := range []int{http.StatusSeeOther, http.StatusTemporaryRedirect} {
+		for _, custom := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/custom=%v", status, custom), func(t *testing.T) {
+				f := newFakeServer(t)
+				var hops atomic.Int32
+				f.setHandler(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/capabilities":
+						writeJSON(w, 200, map[string][]string{"capabilities": {"files.archive.v1", "terminals.v1"}})
+					case "/next":
+						hops.Add(1)
+						w.WriteHeader(200)
+					default:
+						http.Redirect(w, r, "/next", status)
+					}
+				})
+				cfg := Config{Domain: f.srv.URL}
+				if custom {
+					cfg.HTTPClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+				}
+				c, err := NewClient(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, err := range []error{c.WriteArchive(t.Context(), "s", "/tmp", []byte("tar")), c.TerminalInput(t.Context(), "s", "pty", []byte("input"))} {
+					if e, ok := errors.AsType[*Error](err); !ok || e.StatusCode != status {
+						t.Errorf("write = %v, want original HTTP %d", err, status)
+					}
+				}
+				if hops.Load() != 0 || f.count(http.MethodPut, "/v1/sandboxes/s/files/archive") != 1 || f.count(http.MethodPost, "/v1/sandboxes/s/terminals/pty/input") != 1 {
+					t.Fatalf("writes must stop at the first response; redirect target received %d requests", hops.Load())
+				}
+				if custom {
+					if _, err := c.ReadArchive(t.Context(), "s", "/tmp"); err != nil || hops.Load() != 1 {
+						t.Errorf("ordinary GET lost configured redirect policy: err = %v, hops = %d", err, hops.Load())
+					}
+				}
+			})
+		}
 	}
 }
 

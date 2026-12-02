@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ruhuang2001/execlet/internal/daemon"
@@ -44,6 +45,47 @@ func (s *scripted) livenessCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.livenessN
+}
+
+type stalledFinalCounter struct {
+	*membackend.Backend
+	calls int
+}
+
+func (b *stalledFinalCounter) OOMKillCount(ctx context.Context, _ string) (int64, error) {
+	b.calls++
+	if b.calls == 2 {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(2 * daemon.BackendCallTimeout):
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
+
+func TestStalledCompletionCounterDoesNotHoldExecutionSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		b := &stalledFinalCounter{Backend: h.be}
+		h.s = daemon.New(b)
+		h.be.Programs["exit"] = memExit
+		sb := h.create(daemon.CreateRequest{})
+		req := daemon.ExecuteRequest{Command: []string{"exit", "17"}}
+		ex, _, err := h.s.StartExecution(t.Context(), sb.ID, req)
+		wantNoError(t, err)
+		time.Sleep(daemon.BackendCallTimeout + time.Second)
+		synctest.Wait()
+		got, err := h.s.GetExecution(sb.ID, ex.ID)
+		if err != nil || got.TerminationReason == nil || *got.TerminationReason != daemon.ReasonExited || got.ExitCode == nil || *got.ExitCode != 17 {
+			t.Fatalf("after stalled final OOM read: %+v, %v", got, err)
+		}
+		_, created, err := h.s.StartExecution(t.Context(), sb.ID, req)
+		if !created || err != nil {
+			t.Fatalf("slot after counter timeout: created=%v err=%v", created, err)
+		}
+	})
 }
 
 type lostGuestProcess struct{ daemon.Process }

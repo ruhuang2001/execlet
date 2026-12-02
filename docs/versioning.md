@@ -55,6 +55,11 @@ client configuration with `./bin/execletctl doctor mcp` and your workspace/image
 arguments. The renamed CLI uses a different receipt directory and ownership
 scope; an old sandbox ID or a copied receipt cannot reconnect a session.
 
+New sandboxes created by `execletctl run -- code` use the [digest-pinned uv
+image](../internal/guestimage/python.go). Pre-pull and allow that exact image,
+or pass `--image python:3.12-alpine` if the old allowlist must stay in place.
+Reusing a sandbox with `--sandbox` does not replace its image.
+
 ## Upgrading from v0.0.2 to v0.0.3
 
 `PUT /v1/sandboxes/{sandbox_id}/files` now returns HTTP 200 with a JSON
@@ -227,8 +232,10 @@ The workflow resolves the tag to an immutable commit on `main`. A dispatch
 uses `main`'s reusable CI definition but checks out the resolved source and
 runs that revision's applicable gates. Only then does the publishing job get
 `contents: write`. It builds four non-snapshot archives, verifies their
-checksums and native version output, uploads to a draft, downloads the
-attachments again, and checks them against the CI build before publishing.
+checksums and native version output. For Execlet releases it also runs the
+packaged README and quickstart examples with the versioned Linux amd64
+binaries before uploading anything. The workflow uploads to a draft,
+downloads the attachments again, and checks them against that same build.
 The release notes include a link to the responsible Actions run.
 
 Existing release notes are retained. A published Release is never overwritten.

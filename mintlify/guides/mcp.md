@@ -45,6 +45,10 @@ Use these tools to run a test and inspect the result:
 | `read_file` / `write_file` | Read or write a UTF-8 file inside the sandbox |
 | `destroy_sandbox` | Remove the sandbox and discard its local sync manifest |
 
+If `run_command` reports `observation_failed`, the command was accepted but
+its outcome is unconfirmed. Pass its `execution_id` to `get_execution` in the
+same sandbox; starting another command can repeat side effects.
+
 Calls that address a sandbox renew its lifetime (except destruction). The
 default is **1,800 seconds**. Set `--sandbox-ttl` to change it. Without calls to
 renew it, the sandbox expires even if the client is still connected.

@@ -12,7 +12,7 @@ from ._cancel import CancellationToken, _Cancellation
 from ._errors import Error, outcome_error
 from ._models import Event, ExecuteRequest, Execution
 from ._stream import read_event, read_frame
-from ._transport import _backoff, _sleep, _status_error
+from ._transport import _StartAttempts, _backoff, _sleep, _status_error
 
 
 class Client(SandboxAPI):
@@ -43,13 +43,21 @@ class Client(SandboxAPI):
                         return
                     if kind == "stdout" and event_id is not None and event_id > offset:
                         try:
-                            data = base64.b64decode(
-                                json.loads(text)["data"], validate=True
-                            )
+                            payload = json.loads(text)
+                            data = base64.b64decode(payload["data"], validate=True)
+                            truncated = payload.get("truncated", False)
+                            if not isinstance(truncated, bool):
+                                raise ValueError("truncated must be a boolean")
                         except (ValueError, KeyError, TypeError) as err:
                             raise Error(
                                 "stream", "invalid terminal frame", cause=err
                             ) from err
+                        if truncated:
+                            first_retained = event_id - len(data)
+                            if first_retained <= offset:
+                                raise Error("stream", "invalid truncated terminal offset")
+                            raise Error("terminal_gap", f"terminal output was lost; resume at byte {first_retained}",
+                                        resume_offset=first_retained)
                         offset = event_id
                         yield data
         except _Cancellation as err:
@@ -156,6 +164,7 @@ class Client(SandboxAPI):
     def _cancel_remote(
         self, sandbox_id: str, execution_id: str | None, *,
         request: ExecuteRequest | None = None, cause: BaseException | None = None,
+        start: _StartAttempts | None = None,
     ) -> NoReturn:
         """Recover and confirm under one fresh five-second total deadline."""
         cleanup = CancellationToken(timeout=5)
@@ -163,13 +172,8 @@ class Client(SandboxAPI):
         execution = Execution(id=execution_id or "", sandbox_id=sandbox_id)
         try:
             if request is not None:
-                recovered = Execution.from_dict(self._json(
-                    "POST", self._sandbox_path(sandbox_id) + "/executions",
-                    json_body=request.to_dict(), cancel=cleanup,
-                ))
-                if recovered.sandbox_id != sandbox_id:
-                    raise Error("decode", "recovered start identifies another sandbox")
-                execution = recovered
+                start = start or _StartAttempts(sandbox_id)
+                execution = self._start_attempt(start, request.to_dict(), cleanup)
                 execution_id = execution.id
             if not execution_id:
                 raise Error("decode", "cancellation requires an execution id")
@@ -188,6 +192,8 @@ class Client(SandboxAPI):
             ):
                 raise Error("backend_error", "cancellation snapshot did not confirm a known terminal outcome")
         except (Error, _Cancellation) as exc:
+            if not execution.id and start and start.retained:
+                execution = start.retained.execution
             raise Error(
                 "cancel_unconfirmed", "could not confirm that remote execution stopped",
                 execution=execution, idempotency_key=key, cause=exc,

@@ -197,24 +197,29 @@ func (g *guestSession) close() {
 	}
 }
 func (g *guestSession) call(ctx context.Context, kind byte, req protocol.Request, out any) error {
+	_, err := g.exchange(ctx, kind, req, out)
+	return err
+}
+
+func (g *guestSession) exchange(ctx context.Context, kind byte, req protocol.Request, out any) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, daemon.BackendCallTimeout)
 	defer cancel()
 	select {
 	case g.lock <- struct{}{}:
 		defer func() { <-g.lock }()
 	case <-ctx.Done():
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 	if g.closed {
-		return errors.New("guest relay closed")
+		return false, errors.New("guest relay closed")
 	}
 	if g.stream != nil {
 		state, err := g.b.api.ContainerInspect(ctx, g.id)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if state.State.Paused {
-			return &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox is paused"}
+			return false, &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox is paused"}
 		}
 	}
 	opening := g.stream == nil
@@ -227,14 +232,14 @@ func (g *guestSession) call(ctx context.Context, kind byte, req protocol.Request
 				_ = stream.Close()
 			}
 			stop()
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 		if err != nil {
 			stop()
 			if strings.Contains(err.Error(), "is paused") {
-				return &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox is paused"}
+				return false, &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox is paused"}
 			}
-			return err
+			return false, err
 		}
 		g.stream = &guestStream{ReadWriteCloser: stream, stop: stop}
 	}
@@ -250,9 +255,11 @@ func (g *guestSession) call(ctx context.Context, kind byte, req protocol.Request
 			err = errors.New("incompatible guest protocol")
 		}
 	}
-	if err == nil {
+	attempted := err == nil
+	if attempted {
 		err = protocol.Write(stream, kind, req)
 		if errors.Is(err, protocol.ErrFrameTooLarge) {
+			attempted = false
 			err = &daemon.Error{Code: daemon.CodePayloadTooLarge, Message: err.Error(), Err: err}
 		}
 	}
@@ -266,7 +273,7 @@ func (g *guestSession) call(ctx context.Context, kind byte, req protocol.Request
 		_ = stream.Close()
 		g.stream = nil
 	}
-	return err
+	return attempted, err
 }
 
 func readGuestReply(stream io.Reader, kind byte, req protocol.Request, out any) error {

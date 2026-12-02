@@ -26,6 +26,7 @@ type Error struct {
 	Message        string
 	Execution      *Execution
 	IdempotencyKey string
+	ResumeOffset   uint64
 	Cause          error
 }
 

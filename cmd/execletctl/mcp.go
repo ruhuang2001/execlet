@@ -185,13 +185,19 @@ func respond(out toolOutput, err error) (*mcp.CallToolResult, any, error) {
 	result := &mcp.CallToolResult{}
 	if err != nil {
 		code, message := "internal_error", err.Error()
-		if isConnectionRefused(err) {
+		fields := make(map[string]string)
+		sdk, ok := errors.AsType[*sandbox.Error](err)
+		if ok && sdk.Execution != nil && sdk.Execution.ID != "" {
+			code = cmp.Or(sdk.Code, code)
+			fields["execution_id"] = sdk.Execution.ID
+		} else if isConnectionRefused(err) {
 			code, message = "daemon_unreachable", "run execletctl doctor: "+message
-		} else if sdk, ok := errors.AsType[*sandbox.Error](err); ok {
+		} else if ok {
 			code = cmp.Or(sdk.Code, code)
 		}
 		result.IsError = true
-		out = toolOutput{code + ": " + message, map[string]string{"code": code, "message": message}}
+		fields["code"], fields["message"] = code, message
+		out = toolOutput{code + ": " + message, fields}
 	}
 	result.Content = []mcp.Content{&mcp.TextContent{Text: out.summary}}
 	return result, out.value, nil

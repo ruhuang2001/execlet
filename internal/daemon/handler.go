@@ -455,7 +455,7 @@ func writeDaemonError(ctx context.Context, w http.ResponseWriter, err error) {
 	if e.Code == CodeBackendError || e.Code == CodeInternal {
 		contextLogger(ctx).ErrorContext(ctx, "request failed", "code", e.Code)
 	}
-	writeError(w, statusFor(e.Code), string(e.Code), e.Message)
+	writeJSON(w, statusFor(e.Code), e)
 }
 
 func statusFor(code Code) int {

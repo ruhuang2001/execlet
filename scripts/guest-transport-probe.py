@@ -137,6 +137,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     ):
                         self.server.fault = ""
                         return
+                    if kind == "H" and self.server.fault == "lost_hello":
+                        self.server.fault = ""
+                        return
                     if kind == "H" and self.server.fault == "version":
                         data = data.replace(b'"Version":1', b'"Version":9')
                     if kind == "S" and self.server.fault == "oversize":
@@ -149,12 +152,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = handle_one
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", type=Path, default=Path("bin/execletd"))
-    parser.add_argument("--out", type=Path, default=Path("artifacts/guest-transport"))
-    args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
+def probe(binary, out, *, recoverable):
+    out.mkdir(parents=True, exist_ok=True)
     owner = "guest-wire-" + uuid.uuid4().hex
 
     def docker(*args):
@@ -170,16 +169,17 @@ def main():
         socket_path = str(Path(d) / "docker.sock")
         with (
             Engine(socket_path, upstream.removeprefix("unix://")) as proxy,
-            (args.out / "daemon.log").open("w") as log,
+            (out / "daemon.log").open("w") as log,
         ):
             threading.Thread(target=proxy.serve_forever, daemon=True).start()
             server = subprocess.Popen(
                 [
-                    str(args.server.resolve()),
+                    str(binary.resolve()),
                     "-docker",
                     socket_path,
                     "-owner",
                     owner,
+                    *(["-state-dir", str(Path(d) / "state"), "-recover-running"] if recoverable else []),
                     "-addr",
                     f"127.0.0.1:{port}",
                 ],
@@ -207,7 +207,7 @@ def main():
 
             def record(name, value):
                 report[name] = value
-                (args.out / "report.json").write_text(
+                (out / "report.json").write_text(
                     json.dumps(report, indent=2) + "\n"
                 )
 
@@ -264,7 +264,10 @@ def main():
                 proxy.fault = ""
                 sb, base = create()
                 assert sb["agent_mode"] == "guest"
-                proxy.fault = "lost_start"
+                sibling = call("POST", base + "/executions", {"timeout_ms": 120000, "command": ["sh", "-c",
+                    "echo alive >/tmp/sibling; until test -f /tmp/finish; do sleep .05; done; exit 29"]}, 201)
+                cid = "execlet-" + sb["id"]
+                docker("exec", cid, "sh", "-ec", "until test -s /tmp/sibling; do sleep .05; done")
                 request = {
                     "command": [
                         "sh",
@@ -274,6 +277,17 @@ def main():
                     "timeout_ms": 3000,
                     "idempotency_key": "lost-start",
                 }
+                proxy.fault = "lost_hello"
+                before = len(proxy.frames)
+                rejected = call("POST", base + "/executions", request, 502)
+                assert rejected["code"] == "backend_error" and "execution_id" not in rejected, rejected
+                assert not any(e["op"] == "start" for e in proxy.frames[before:])
+                assert call("GET", base)["state"] == "running"
+                jobs = call("GET", base + "/executions")["executions"]
+                assert [(v["id"], v["state"]) for v in jobs] == [(sibling["id"], "running")], jobs
+                assert docker("exec", cid, "sh", "-ec", "test ! -e /tmp/run-once; cat /tmp/sibling") == "alive"
+                record("failed_hello", {"response": rejected, "start_frames": 0, "surviving_execution": sibling["id"]})
+                proxy.fault = "lost_start"
                 ex = call("POST", base + "/executions", request, 201)
                 eid = ex["id"]
                 for _ in range(100):
@@ -285,9 +299,16 @@ def main():
                 assert call("POST", base + "/executions", request)["id"] == eid
                 events = [e for e in proxy.frames if e["id"] == eid]
                 assert sum(e["op"] == "start" for e in events) == 1 and any(
-                    e["op"] == "read" for e in events
+                    e["op"] == ("reattach" if recoverable else "read") for e in events
                 ), events
                 record("lost_start_reply", {"id": eid, "result": ex, "frames": events})
+                docker("exec", cid, "touch", "/tmp/finish")
+                for _ in range(100):
+                    other = call("GET", base + "/executions/" + sibling["id"])
+                    if other["state"] == "completed":
+                        break
+                    time.sleep(.03)
+                assert other["exit_code"] == 29 and other["termination_reason"] == "exited", other
                 proxy.fault = "oversize"
                 error = call("GET", base + "/files/stat?path=/tmp", expect=502)
                 assert error["code"] == "backend_error"
@@ -324,4 +345,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server", type=Path, default=Path("bin/execletd"))
+    parser.add_argument("--out", type=Path, default=Path("artifacts/guest-transport"))
+    args = parser.parse_args()
+    probe(args.server, args.out, recoverable=False)
+    probe(args.server, args.out / "recovery", recoverable=True)

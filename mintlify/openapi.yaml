@@ -551,12 +551,17 @@ paths:
         the same command without a retained key starts a new execution.
         Reusing a key with a different command, cwd, env, or stdin returns 409
         idempotency_conflict.
+        A guest handshake failure before dispatch does not retain an execution
+        or retire its sandbox. With running recovery enabled, guest executions
+        hold their slot and deadline until the command's Linux session ends.
         A lost Docker start acknowledgment without a process observer returns
-        502 and retains an unknown execution with null exit code and truncated
-        output. The sandbox is retired and removal requested; further starts,
+        502 with execution_id and retains an unknown execution with null exit
+        code and truncated output. The sandbox is retired and removal requested; further starts,
         including keyed replays, return 409 invalid_state. Cleanup failures
-        remain visible and retryable. The five-second runtime start handshake
-        budget does not limit a successfully attached output stream.
+        remain visible and retryable. A 503 with execution_id means the start
+        was accepted but its identity could not be persisted. Inspect that
+        execution rather than retrying with a new key. The five-second runtime
+        start handshake budget does not limit a successfully attached output stream.
       requestBody:
         required: true
         content:
@@ -1456,8 +1461,10 @@ components:
             in execution responses. Only an input fingerprint is retained
             for idempotency comparison. A command may itself print its input.
             JSON bodies are separately bounded at 8 MiB for escaped text.
-            Non-empty input requires writable /tmp and /bin/mkdir, /bin/rm,
-            /bin/rmdir in the image; missing staging tools return backend_error.
+            A recoverable native guest command receives stdin directly. Only
+            the ordinary Docker exec path stages non-empty input and requires
+            writable /tmp and /bin/mkdir, /bin/rm, /bin/rmdir in the image.
+            Managed commands do not accept non-empty stdin.
     ExecutionSummary:
       type: object
       required:
@@ -1610,3 +1617,6 @@ components:
             - unavailable
         message:
           type: string
+        execution_id:
+          type: string
+          description: Retained execution to inspect when startup or identity confirmation failed after dispatch.

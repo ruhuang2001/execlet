@@ -34,6 +34,11 @@ class DockerFault:
         self.path = str(path)
         self.lock = threading.Lock()
         self.fail_remove = False
+        self.trace_lost_create_removal = False
+        self.remove_responses = []
+        self.hold_image_inspect = False
+        self.image_inspect_waiting = threading.Event()
+        self.release_image_inspect = threading.Event()
         self.reject_create = False
         self.drop_create = False
         self.delay_create = False
@@ -86,6 +91,10 @@ class DockerFault:
                     data = head + b'\r\n\r\n' + body
                 with outer.lock:
                     outer.requests.append(line)
+                    hold_inspect = (outer.hold_image_inspect and line.startswith('GET ')
+                                    and '/images/' in path and path.endswith('/json'))
+                    trace_remove = (outer.trace_lost_create_removal and line.startswith('DELETE ')
+                                    and path.split('/')[-1] == outer.lost_create_id)
                     create = line.startswith('POST ') and path.endswith('/containers/create')
                     drop_create = create and outer.drop_create
                     delay_create = create and outer.delay_create
@@ -112,6 +121,10 @@ class DockerFault:
                     if outer.fail_exec and line.startswith('POST ') and '/containers/' in path and path.endswith('/exec'):
                         outer.failed_execs.append(line)
                         fail = True
+                if hold_inspect:
+                    outer.image_inspect_waiting.set()
+                    outer.release_image_inspect.wait(30)
+                    return
                 if delay_create:
                     if disconnect_first:
                         self.request.shutdown(socket.SHUT_RDWR)
@@ -138,10 +151,15 @@ class DockerFault:
                         head = b'\r\n'.join(x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:'))
                         head += b'\r\nConnection: close'
                     upstream.sendall(head + b'\r\n\r\n' + body)
-                    if capture_start or drop_create or delay_create:
+                    if capture_start or drop_create or delay_create or trace_remove:
                         response = http.client.HTTPResponse(upstream)
                         response.begin()
                         payload = response.read()
+                        if trace_remove:
+                            with outer.lock:
+                                outer.remove_responses.append(response.status)
+                            if response.status == 204:
+                                return
                         if delay_create or drop_create:
                             if response.status == 201:
                                 with outer.lock:
@@ -216,6 +234,7 @@ class DockerFault:
     def close(self):
         self.release_start.set()
         self.release_create.set()
+        self.release_image_inspect.set()
         self.server.shutdown()
         self.server.server_close()
         Path(self.path).unlink(missing_ok=True)

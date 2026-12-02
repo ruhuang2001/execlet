@@ -1,9 +1,6 @@
 package daemon
 
-import (
-	"context"
-	"time"
-)
+import "context"
 
 func (s *Sandboxes) ContainerIDForTest(sandboxID string) string {
 	sb, err := s.lookup(sandboxID)
@@ -17,19 +14,7 @@ func (s *Sandboxes) ContainerIDForTest(sandboxID string) string {
 
 func (s *Sandboxes) RetryRemovalsForTest(ctx context.Context) {
 	s.retryRemovals(ctx)
-	s.waitRemovalPassForTest()
-}
-
-func (s *Sandboxes) waitRemovalPassForTest() {
-	for {
-		s.retryMu.Lock()
-		running := s.removalPassRunning
-		s.retryMu.Unlock()
-		if !running {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
+	s.removalWorkers.Wait()
 }
 
 func (s *Sandboxes) ScheduleRemovalCountForTest() int {

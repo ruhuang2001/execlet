@@ -110,7 +110,7 @@ func (c *Client) WriteArchive(ctx context.Context, id, path string, data []byte)
 	if err := c.RequireCapability(ctx, "files.archive.v1"); err != nil {
 		return err
 	}
-	_, err := c.do(ctx, request{method: http.MethodPut, path: "/v1/sandboxes/" + url.PathEscape(id) + "/files/archive", query: "?path=" + url.QueryEscape(path), raw: data})
+	_, err := c.do(ctx, request{method: http.MethodPut, path: "/v1/sandboxes/" + url.PathEscape(id) + "/files/archive", query: "?path=" + url.QueryEscape(path), raw: data, noRedirect: true})
 	return err
 }
 

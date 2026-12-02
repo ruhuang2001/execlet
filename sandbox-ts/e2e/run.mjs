@@ -456,12 +456,22 @@ try {
     return { idempotencyKey: error.idempotencyKey };
   });
 
-  await run('already aborted start sends nothing', async () => {
-    const sb = await create();
-    const controller = new AbortController();
-    controller.abort();
-    await rejected(client.startExecution(sb.id, { command: ['true'] }, { signal: controller.signal }), 'canceled');
+  await run('aborting before dispatch leaves no start, cancel, execution or file', async () => {
+    const sb = await create({ network: 'none' });
+    const marker = '/tmp/sdk-started';
+    for (const alreadyAborted of [true, false]) {
+      const controller = new AbortController();
+      if (alreadyAborted) controller.abort();
+      const pending = client.startExecution(sb.id, { command: ['touch', marker] }, { signal: controller.signal });
+      if (!alreadyAborted) controller.abort();
+      await rejected(pending, 'canceled');
+    }
     assert.equal(starts().length, 0);
+    assert.equal(cancelRequests().length, 0);
+    const executions = await direct.listExecutions(sb.id);
+    assert.deepEqual(executions, []);
+    const missing = await rejected(direct.readFile(sb.id, marker), 'not_found');
+    return { starts: starts().length, cancels: cancelRequests().length, executions: executions.length, marker: missing.code };
   });
 
   await run('ambiguous start recovery has a fresh five second deadline', async () => {

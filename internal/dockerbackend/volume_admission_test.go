@@ -39,13 +39,17 @@ func TestVolumeMountInspection(t *testing.T) {
 }
 
 func TestVolumeCreateDispatchCertainty(t *testing.T) {
-	for _, scenario := range []string{"cancel during inspect", "cannot dial", "response lost"} {
+	for _, scenario := range []string{"cancel during inspect", "cannot dial", "checkpoint failed", "response lost", "response lost after pull"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var posts atomic.Int32
+			var pending atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasPrefix(r.URL.Path, "/images/") {
+					if pending.Load() {
+						t.Errorf("checkpoint already dispatching during %s %s", r.Method, r.URL.Path)
+					}
 					if scenario == "cancel during inspect" {
 						cancel()
 					}
@@ -53,7 +57,13 @@ func TestVolumeCreateDispatchCertainty(t *testing.T) {
 					return
 				}
 				if r.URL.Path == "/containers/create" {
-					posts.Add(1)
+					if !pending.Load() {
+						t.Error("Docker received a create before the dispatch checkpoint")
+					}
+					if posts.Add(1) == 1 && scenario == "response lost after pull" {
+						writeError(w, http.StatusNotFound, "No such image: test")
+						return
+					}
 					panic(http.ErrAbortHandler)
 				}
 				t.Errorf("unexpected Docker call %s", r.URL.Path)
@@ -65,12 +75,23 @@ func TestVolumeCreateDispatchCertainty(t *testing.T) {
 			}
 			b := New(dockerapi.New(server.URL, client))
 			b.guestMode = "auto"
-			id, err := b.Create(ctx, daemon.ContainerSpec{Image: "test", Name: "execlet-sbx_1", Labels: map[string]string{daemon.OwnerLabelKey: "owner", daemon.SandboxIDLabelKey: "sbx_1"}, Mounts: []daemon.BindMount{{Target: "/mnt/test"}}})
+			checkpoint := func(value bool) error {
+				if scenario == "checkpoint failed" {
+					return errors.New("journal offline")
+				}
+				pending.Store(value)
+				return nil
+			}
+			id, err := b.CreateWithCheckpoint(ctx, daemon.ContainerSpec{Image: "test", Name: "execlet-sbx_1", Labels: map[string]string{daemon.OwnerLabelKey: "owner", daemon.SandboxIDLabelKey: "sbx_1"}, Mounts: []daemon.BindMount{{Target: "/mnt/test"}}}, checkpoint)
 			if err == nil {
 				t.Fatal("expected create failure")
 			}
-			if scenario == "response lost" {
-				if id != daemon.PendingVolumeCreatePrefix+"sbx_1" || posts.Load() != 1 {
+			if strings.HasPrefix(scenario, "response lost") {
+				want := int32(1)
+				if scenario == "response lost after pull" {
+					want = 2
+				}
+				if id != daemon.PendingVolumeCreatePrefix+"sbx_1" || posts.Load() != want {
 					t.Fatalf("lost response: id=%q posts=%d", id, posts.Load())
 				}
 			} else if id != "" || posts.Load() != 0 || !errors.Is(err, dockerapi.ErrCreateNotSent) {

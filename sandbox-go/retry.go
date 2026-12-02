@@ -3,11 +3,11 @@ package sandbox
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"time"
 
@@ -59,6 +59,8 @@ type request struct {
 	body                 any
 	repeatable           bool
 	retryUnavailableOnly bool
+	noRedirect           bool
+	start                *executionStart
 	accept               string
 	raw                  []byte
 }
@@ -70,19 +72,19 @@ type response struct {
 }
 
 func (c *Client) do(ctx context.Context, req request) (*response, error) {
-	var lastErr error
 	for attempt := 0; ; attempt++ {
 		resp, err := c.once(ctx, req)
 		if err == nil && resp.status >= 200 && resp.status < 300 {
 			return resp, nil
 		}
+		var lastErr *Error
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, &Error{Code: "canceled", Message: "sandbox: request canceled", Cause: ctx.Err()}
 			}
 			lastErr = &Error{Code: "transport", Message: "sandbox: request failed", Cause: err}
 		} else {
-			lastErr = statusError(resp)
+			lastErr = statusError(resp, req.start)
 		}
 
 		retryable := req.repeatable && (err != nil || retryableStatus(resp.status))
@@ -97,7 +99,7 @@ func (c *Client) do(ctx context.Context, req request) (*response, error) {
 			after = retryAfter(resp.header)
 		}
 		if !sleep(ctx, backoff(attempt, after)) {
-			return nil, lastErr
+			return nil, &Error{Code: "canceled", Message: "sandbox: request canceled", Cause: ctx.Err()}
 		}
 	}
 }
@@ -133,9 +135,33 @@ func (c *Client) once(ctx context.Context, req request) (*response, error) {
 		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 
-	httpResp, err := c.httpClient.Do(httpReq)
+	client := c.httpClient
+	if req.noRedirect {
+		singleHop := *client
+		singleHop.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &singleHop
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if req.start != nil {
+		transport := client.Transport
+		if transport == nil {
+			transport = http.DefaultTransport
+		}
+		if _, ok := transport.(*http.Transport); ok {
+			trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { req.start.dispatched.Store(true) }}
+			httpReq = httpReq.WithContext(httptrace.WithClientTrace(ctx, trace))
+		} else {
+			req.start.dispatched.Store(true)
+		}
+	}
+	httpResp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, err
+	}
+	if req.start != nil {
+		req.start.dispatched.Store(true)
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
@@ -146,17 +172,22 @@ func (c *Client) once(ctx context.Context, req request) (*response, error) {
 	return &response{status: httpResp.StatusCode, header: httpResp.Header, body: data}, nil
 }
 
-func statusError(resp *response) *Error {
+func statusError(resp *response, start *executionStart) *Error {
 	var payload struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
+		Code        string `json:"code"`
+		Message     string `json:"message"`
+		ExecutionID string `json:"execution_id"`
 	}
 	_ = json.Unmarshal(resp.body, &payload)
 	message := payload.Message
 	if message == "" {
 		message = fmt.Sprintf("sandbox: unexpected status %d", resp.status)
 	}
-	return &Error{StatusCode: resp.status, Code: payload.Code, Message: message}
+	e := &Error{StatusCode: resp.status, Code: payload.Code, Message: message}
+	if start != nil {
+		start.remember(e, payload.ExecutionID)
+	}
+	return e
 }
 
 func decode(resp *response, out any) error {
@@ -183,8 +214,4 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
-}
-
-func isCanceled(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }

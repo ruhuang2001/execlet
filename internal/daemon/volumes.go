@@ -23,6 +23,13 @@ const (
 	maxVolumeMounts  = 8
 )
 
+type volumeCreatePhase string
+
+const (
+	volumePreparing   volumeCreatePhase = "preparing"
+	volumeDispatching volumeCreatePhase = "dispatching"
+)
+
 type Volume struct {
 	ID        string    `json:"id"`
 	SizeBytes int64     `json:"size_bytes"`
@@ -93,10 +100,17 @@ type volumeRecord struct {
 	busy  bool
 }
 
+type volumeAccess int
+
+const (
+	volumeIdentity volumeAccess = iota
+	volumeWritable
+)
+
 type volumeDisk interface {
 	reserve(string) error
 	create(Volume) error
-	ensure(Volume) error
+	ensure(Volume, volumeAccess) error
 	remove(Volume) error
 	path(string) string
 }
@@ -147,7 +161,7 @@ func (s *Sandboxes) openVolumes(j *Journal, entries []os.DirEntry) error {
 		switch entry.State {
 		case "creating", "deleting":
 		case "ready":
-			if err := v.disk.ensure(entry.Volume); err != nil {
+			if err := v.disk.ensure(entry.Volume, volumeIdentity); err != nil {
 				return fmt.Errorf("restore volume %s: %w", entry.ID, err)
 			}
 		default:
@@ -298,7 +312,7 @@ func (v *volumes) remove(entry volumeRecord) error {
 	return nil
 }
 
-func (v *volumes) bind(id string, mounts []VolumeMount) ([]BindMount, error) {
+func (v *volumes) bind(id string, mounts []VolumeMount, access volumeAccess) ([]BindMount, error) {
 	if len(mounts) == 0 {
 		return nil, nil
 	}
@@ -325,7 +339,7 @@ func (v *volumes) bind(id string, mounts []VolumeMount) ([]BindMount, error) {
 	v.mu.Unlock()
 	binds := make([]BindMount, 0, len(mounts))
 	for i, mount := range mounts {
-		if err := v.disk.ensure(entries[i]); err != nil {
+		if err := v.disk.ensure(entries[i], access); err != nil {
 			v.release(id)
 			return nil, &Error{Code: CodeUnavailable, Message: "cannot verify bounded volume storage", Err: err}
 		}
@@ -339,15 +353,7 @@ func (s *Sandboxes) resolveVolumeCreate(ctx context.Context, sb *sandbox) error 
 	if !ok {
 		return errors.New("volume recovery requires a deployment policy")
 	}
-	resolver, ok := policy.Backend.(interface {
-		ResolveVolumeCreate(context.Context, string, string) (string, error)
-	})
-	if !ok {
-		return errors.New("backend cannot resolve pending volume attachments")
-	}
-	call, cancel := backendCtx(ctx)
-	id, err := resolver.ResolveVolumeCreate(call, sb.id, s.owner)
-	cancel()
+	id, err := resolvePendingCreate(ctx, policy.Backend, sb.id, s.owner)
 	if err != nil {
 		return err
 	}

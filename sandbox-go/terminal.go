@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -47,7 +48,7 @@ func (c *Client) TerminalInput(ctx context.Context, sb, id string, data []byte) 
 	if err := c.RequireCapability(ctx, "terminals.v1"); err != nil {
 		return err
 	}
-	_, err := c.do(ctx, request{method: http.MethodPost, path: terminalPath(sb, id) + "/input", raw: data})
+	_, err := c.do(ctx, request{method: http.MethodPost, path: terminalPath(sb, id) + "/input", raw: data, noRedirect: true})
 	return err
 }
 
@@ -87,7 +88,7 @@ func (c *Client) StreamTerminal(ctx context.Context, sb, id string, offset uint6
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return statusError(&response{status: resp.StatusCode, body: body})
+		return statusError(&response{status: resp.StatusCode, body: body}, nil)
 	}
 	events := newSSEReader(resp.Body)
 	for {
@@ -108,6 +109,13 @@ func (c *Client) StreamTerminal(ctx context.Context, sb, id string, offset uint6
 			data, err := base64.StdEncoding.DecodeString(event.Data)
 			if err != nil {
 				return err
+			}
+			if event.truncated {
+				if uint64(len(data)) >= event.ID-offset {
+					return &Error{Code: "stream", Message: "sandbox: truncated terminal frame does not identify a gap"}
+				}
+				resume := event.ID - uint64(len(data))
+				return &Error{Code: "terminal_gap", Message: fmt.Sprintf("sandbox: terminal output lost; resume at byte offset %d", resume), ResumeOffset: resume}
 			}
 			if _, err := output.Write(data); err != nil {
 				return err

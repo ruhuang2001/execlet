@@ -6,16 +6,19 @@ import http.client
 import json
 import os
 import random
+import re
 import select
 import socket
 import threading
 import time
 from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from ._cancel import CancellationToken, _Cancellation
 from ._errors import Error
+from ._models import Execution
 
 
 def _backoff(attempt: int, retry_after: str = "") -> float:
@@ -65,16 +68,31 @@ def _connect(conn, cancel):
         raise errors[0]
 
 
-def _status_error(status: int, body: bytes) -> Error:
+def _status_error(status: int, body: bytes, *, start_sandbox_id: str | None = None) -> Error:
     code, message = "http_error", "HTTP " + str(status)
+    execution_id = None
     try:
         payload = json.loads(body)
         if isinstance(payload, dict):
             code = payload.get("code") or code
             message = payload.get("message") or message
+            execution_id = payload.get("execution_id")
     except (ValueError, UnicodeError):
         message = body.decode("utf-8", errors="replace") or message
-    return Error(str(code), str(message), status_code=status)
+    execution = None
+    if status in (502, 503) and start_sandbox_id is not None:
+        if status == 502 and (not isinstance(execution_id, str) or not execution_id):
+            match = re.search(r"\bretained execution ([^;\s]+)", message) if isinstance(message, str) else None
+            execution_id = match.group(1) if match else None
+        if isinstance(execution_id, str) and execution_id:
+            execution = Execution(id=execution_id, sandbox_id=start_sandbox_id)
+    return Error(str(code), str(message), status_code=status, execution=execution)
+
+
+@dataclass
+class _StartAttempts:
+    sandbox_id: str
+    retained: Error | None = None
 
 
 class _Deadlines:
@@ -275,7 +293,8 @@ class Transport:
                     response.close()
                 conn.close()
 
-    def _request(self, method, path, *, body=None, json_body=None, cancel=None, retry=True, optional_no_content=False):
+    def _request(self, method, path, *, body=None, json_body=None, cancel=None, retry=True,
+                 optional_no_content=False, start: _StartAttempts | None = None):
         headers = {}
         if json_body is not None:
             try:
@@ -301,7 +320,9 @@ class Transport:
                                 return None
                             return data
                         after = response.getheader("Retry-After", "")
-                        error = _status_error(response.status, data)
+                        error = _status_error(response.status, data, start_sandbox_id=start.sandbox_id if start else None)
+                        if start and start.retained is None and error.execution is not None:
+                            start.retained = error
                 except Error as exc:
                     error = exc
                     dispatched = dispatched or getattr(exc, "_dispatched", False)

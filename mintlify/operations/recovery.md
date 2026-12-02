@@ -49,6 +49,11 @@ Reattachment requires the same live guest agent and container, with every
 active job accounted for. A graceful shutdown ends active work.
 </Note>
 
+For an eligible native command, recovery tracks the whole Linux session, not
+just its leader. A descendant with all its output redirected still occupies
+the slot and remains subject to the command deadline. A confirmed managed
+PID is written to the journal before the replacement daemon serves queries.
+
 ## What survives
 
 | Artifact | Survives a restart |

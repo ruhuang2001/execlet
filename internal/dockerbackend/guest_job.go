@@ -36,7 +36,7 @@ func (b *Backend) execGuest(ctx context.Context, g *guestSession, spec daemon.Ex
 	var hello protocol.Result
 	if err := reader.call(ctx, 'H', protocol.Request{}, &hello); err != nil {
 		g.closeReader(id)
-		return nil, err
+		return nil, errors.Join(daemon.ErrStartNotSent, err)
 	}
 	if spec.RecoveryToken != "" && (!hello.Recoverable || hello.Version != protocol.Version) {
 		g.closeReader(id)
@@ -51,7 +51,11 @@ func (b *Backend) execGuest(ctx context.Context, g *guestSession, spec daemon.Ex
 		req.CancelGraceNS = int64(spec.RecoveryGrace)
 	}
 	var result protocol.Result
-	if err := g.call(ctx, 'C', req, &result); err != nil {
+	if attempted, err := g.exchange(ctx, 'C', req, &result); err != nil {
+		if !attempted {
+			g.closeReader(id)
+			return nil, errors.Join(daemon.ErrStartNotSent, err)
+		}
 		if _, known := errors.AsType[*daemon.Error](err); known {
 			g.closeReader(id)
 			return nil, err

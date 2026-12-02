@@ -120,11 +120,11 @@ func (s *Sandboxes) retryRemovals(ctx context.Context) {
 		return
 	}
 	passCtx, cancel := context.WithTimeout(ctx, removalPassBudget)
-	go func() {
+	s.removalWorkers.Go(func() {
 		defer cancel()
 		defer s.finishRemovalPass()
 		s.runRemovalPass(passCtx)
-	}()
+	})
 }
 
 func (s *Sandboxes) runRemovalPass(ctx context.Context) {
@@ -144,7 +144,45 @@ func (s *Sandboxes) runRemovalPass(ctx context.Context) {
 	}
 }
 
+type removalRetry struct {
+	sandboxID string
+	standby   *standbyIntent
+}
+
+func resolvePendingCreate(ctx context.Context, backend Backend, sandboxID, owner string) (string, error) {
+	resolver, ok := backend.(interface {
+		ResolvePendingCreate(context.Context, string, string) (string, error)
+	})
+	if !ok {
+		return "", errors.New("backend cannot resolve pending container creates")
+	}
+	call, cancel := backendCtx(ctx)
+	defer cancel()
+	return resolver.ResolvePendingCreate(call, sandboxID, owner)
+}
+
 func (s *Sandboxes) retryRemoval(ctx context.Context, id string) {
+	if strings.HasPrefix(id, PendingStandbyCreatePrefix) {
+		s.retryMu.Lock()
+		retry := s.retryIDs[id]
+		s.retryMu.Unlock()
+		if retry.standby == nil {
+			return
+		}
+		exact, err := s.resolveStandby(ctx, retry.standby)
+		if err != nil {
+			s.metrics.cleanupFailed()
+			return
+		}
+		if p, ok := s.backend.(*PolicyBackend); ok {
+			p.rekeyAllocation(id, exact)
+		}
+		s.retryMu.Lock()
+		delete(s.retryIDs, id)
+		s.retryIDs[exact] = retry
+		s.retryMu.Unlock()
+		id = exact
+	}
 	if err := s.removeBounded(ctx, id); err == nil || errors.Is(err, ErrNotFound) {
 		s.confirmRemoval("", id)
 	} else {
@@ -158,7 +196,7 @@ func (s *Sandboxes) resolvePendingRemoval(ctx context.Context, sandboxID, pendin
 		return "", err
 	}
 	if !sb.mu.TryLock() {
-		return "", ErrVolumeCreateUnconfirmed
+		return "", ErrCreateUnconfirmed
 	}
 	defer sb.mu.Unlock()
 	if err := s.resolveVolumeCreate(ctx, sb); err != nil {
@@ -166,7 +204,7 @@ func (s *Sandboxes) resolvePendingRemoval(ctx context.Context, sandboxID, pendin
 	}
 	s.retryMu.Lock()
 	delete(s.retryIDs, pendingID)
-	s.retryIDs[sb.container] = sandboxID
+	s.retryIDs[sb.container] = removalRetry{sandboxID: sandboxID}
 	s.retryMu.Unlock()
 	return sb.container, nil
 }
@@ -175,8 +213,8 @@ func (s *Sandboxes) pendingRemovals(standbyOnly bool) []string {
 	s.retryMu.Lock()
 	defer s.retryMu.Unlock()
 	ids := make([]string, 0, len(s.retryIDs))
-	for id, sandboxID := range s.retryIDs {
-		if !standbyOnly || sandboxID == "" {
+	for id, retry := range s.retryIDs {
+		if !standbyOnly || retry.sandboxID == "" {
 			ids = append(ids, id)
 		}
 	}
@@ -191,12 +229,19 @@ func (s *Sandboxes) removeBounded(ctx context.Context, containerID string) error
 
 func (s *Sandboxes) confirmRemoval(sandboxID, containerID string) {
 	s.retryMu.Lock()
+	retry := s.retryIDs[containerID]
 	if sandboxID == "" {
-		sandboxID = s.retryIDs[containerID]
+		sandboxID = retry.sandboxID
+		if retry.standby != nil {
+			sandboxID = retry.standby.SandboxID
+		}
 	}
 	delete(s.reservationLive, sandboxID)
 	delete(s.retryIDs, containerID)
 	s.retryMu.Unlock()
+	if retry.standby != nil && s.journal != nil {
+		s.journal.remove(retry.standby.filename())
+	}
 	s.volumes.release(sandboxID)
 }
 
@@ -217,10 +262,14 @@ func (s *Sandboxes) finishRemovalPass() {
 }
 
 func (s *Sandboxes) queueStandbyRemoval(containerID string) {
+	s.queueRemoval(containerID, removalRetry{})
+}
+
+func (s *Sandboxes) queueRemoval(containerID string, retry removalRetry) {
 	s.metrics.cleanupFailed()
 	s.retryMu.Lock()
 	defer s.retryMu.Unlock()
-	s.retryIDs[containerID] = ""
+	s.retryIDs[containerID] = retry
 }
 
 func (s *Sandboxes) removeOrQueue(ctx context.Context, sandboxID, containerID string) error {
@@ -236,7 +285,7 @@ func (s *Sandboxes) removeOrQueue(ctx context.Context, sandboxID, containerID st
 	if _, held := s.reservationLive[sandboxID]; !held {
 		return nil
 	}
-	s.retryIDs[containerID] = sandboxID
+	s.retryIDs[containerID] = removalRetry{sandboxID: sandboxID}
 	return s.unconfirmedRemoval(containerID)
 }
 
@@ -316,6 +365,7 @@ func (s *Sandboxes) sweepIndividually(ctx context.Context, order []*sandbox) {
 }
 
 func (s *Sandboxes) Run(ctx context.Context) {
+	defer s.removalWorkers.Wait()
 	if s.volumes != nil {
 		done := make(chan struct{})
 		go func() { defer close(done); s.retryVolumeRollbacks(ctx) }()
@@ -325,7 +375,7 @@ func (s *Sandboxes) Run(ctx context.Context) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			b.maintainPrewarm(ctx, s.owner, s.queueStandbyRemoval)
+			s.maintainPrewarm(ctx, b)
 			s.drainPrewarm(ctx, b)
 		}()
 		defer func() { <-done }()

@@ -27,7 +27,12 @@ func (s *Sandboxes) reattachRunning(ctx context.Context, sb *sandbox) (bool, err
 			if !ok || managed.PID() <= 0 {
 				return false, nil
 			}
-			ex.pid = managed.PID()
+			if ex.pid != managed.PID() {
+				ex.pid = managed.PID()
+				if err := ex.persist(ex.snapshotLocked(), nil); err != nil {
+					return false, fmt.Errorf("persist reattached execution %s identity: %w", ex.id, err)
+				}
+			}
 		}
 		ex.proc = proc
 		ex.oomBaseline = -1

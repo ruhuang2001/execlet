@@ -16,7 +16,7 @@ from ._models import (
     Capabilities, CommandAttachment, CreateSandboxRequest, CreateVolumeRequest, ExecuteRequest,
     Execution, ExecutionKillResult, FileEntry, FileList, Sandbox, UpdateSandboxRequest, Volume,
 )
-from ._transport import Transport
+from ._transport import Transport, _StartAttempts
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
@@ -275,38 +275,44 @@ class SandboxAPI(Transport, ABC):
         if keyed_request.timeout_ms is not None:
             required.append("e2b.background.v1")
         self.require_capabilities(*required, cancel=cancel)
+        start = _StartAttempts(sandbox_id)
         try:
-            payload = self._json(
-                "POST",
-                self._sandbox_path(sandbox_id) + "/executions",
-                json_body=body,
-                cancel=cancel,
-            )
-            try:
-                execution = Execution.from_dict(payload)
-                if execution.sandbox_id != sandbox_id:
-                    raise Error("decode", "start response identifies a different sandbox")
-                return execution
-            except Error as exc:
-                execution_id = payload.get("id")
-                if isinstance(execution_id, str) and execution_id:
-                    exc.execution = Execution(id=execution_id, sandbox_id=sandbox_id)
-                raise
+            return self._start_attempt(start, body, cancel)
         except _Cancellation as exc:
+            if not exc.dispatched:
+                raise Error("canceled", cause=exc) from exc
             if not cancel_remote:
                 raise Error(
                     "wait_timeout", "stopped waiting; remote start may have been accepted",
+                    execution=start.retained.execution if start.retained else None,
                     idempotency_key=keyed_request.idempotency_key, cause=exc,
                 ) from exc
-            if not exc.dispatched:
-                raise Error("canceled", cause=exc) from exc
             return self._cancel_remote(
-                sandbox_id, execution_id=None, request=keyed_request, cause=exc
+                sandbox_id, execution_id=None, request=keyed_request, cause=exc, start=start,
             )
         except Error as exc:
             if not exc.idempotency_key:
                 exc.idempotency_key = keyed_request.idempotency_key
             raise
+
+    def _start_attempt(self, start: _StartAttempts, body, cancel) -> Execution:
+        payload = {}
+        try:
+            payload = self._json("POST", self._sandbox_path(start.sandbox_id) + "/executions",
+                                 json_body=body, cancel=cancel, start=start)
+            execution = Execution.from_dict(payload)
+            if execution.sandbox_id != start.sandbox_id:
+                raise Error("decode", "start response identifies a different sandbox")
+        except Error as exc:
+            if start.retained is not None:
+                raise start.retained
+            execution_id = payload.get("id")
+            if isinstance(execution_id, str) and execution_id:
+                exc.execution = Execution(id=execution_id, sandbox_id=start.sandbox_id)
+            raise
+        if start.retained and execution.id != start.retained.execution.id:
+            raise start.retained
+        return execution
 
     @_public_cancellation
     def get_execution(
@@ -551,6 +557,7 @@ class SandboxAPI(Transport, ABC):
     def _cancel_remote(
         self, sandbox_id: str, execution_id: str | None, *,
         request: ExecuteRequest | None = None, cause: BaseException | None = None,
+        start: _StartAttempts | None = None,
     ) -> NoReturn:
         """Recover and confirm cancellation, then raise its typed outcome."""
         raise NotImplementedError

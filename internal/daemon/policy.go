@@ -161,10 +161,10 @@ func (b *PolicyBackend) usageLocked() PolicyUsage {
 func (b *PolicyBackend) Usage() PolicyUsage { b.mu.Lock(); defer b.mu.Unlock(); return b.usageLocked() }
 
 func (b *PolicyBackend) Create(ctx context.Context, spec ContainerSpec) (string, error) {
-	return b.createFresh(ctx, spec)
+	return b.CreateWithCheckpoint(ctx, spec, nil)
 }
 
-func (b *PolicyBackend) createFresh(ctx context.Context, spec ContainerSpec) (string, error) {
+func (b *PolicyBackend) CreateWithCheckpoint(ctx context.Context, spec ContainerSpec, checkpoint CreateCheckpoint) (string, error) {
 	if !b.allowedRuntime(spec.Runtime) || spec.Name == "" || !b.policy.allowsImage(spec.Image) || !slices.Contains(b.policy.Networks, spec.Network) || spec.NanoCPUs <= 0 || spec.MemoryMB < MinMemoryMB || int64(spec.MemoryMB) > math.MaxInt64>>20 || spec.PidsLimit < MinPidsLimit {
 		return "", errorf(CodeInvalidRequest, "deployment policy rejects image, network or unlimited CPU")
 	}
@@ -176,12 +176,9 @@ func (b *PolicyBackend) createFresh(ctx context.Context, spec ContainerSpec) (st
 	}
 	b.allocations[spec.Name] = spec
 	b.mu.Unlock()
-	id, err := b.Backend.Create(ctx, spec)
+	id, err := createWithCheckpoint(ctx, b.Backend, spec, checkpoint)
 	if id != "" {
-		b.mu.Lock()
-		delete(b.allocations, spec.Name)
-		b.allocations[id] = spec
-		b.mu.Unlock()
+		b.rekeyAllocation(spec.Name, id)
 	}
 	if err == nil {
 		err = b.Backend.(interface {
@@ -195,7 +192,7 @@ func (b *PolicyBackend) createFresh(ctx context.Context, spec ContainerSpec) (st
 			b.mu.Unlock()
 			return "", backendError(err)
 		}
-		if len(spec.Mounts) != 0 {
+		if len(spec.Mounts) != 0 || spec.Standby {
 			return id, backendError(err)
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), BackendCallTimeout)
@@ -212,8 +209,8 @@ func (b *PolicyBackend) rekeyAllocation(oldID, newID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if spec, exists := b.allocations[oldID]; exists {
-		b.allocations[newID] = spec
 		delete(b.allocations, oldID)
+		b.allocations[newID] = spec
 	}
 }
 

@@ -21,11 +21,11 @@ type volumeDiskStub struct {
 	reclaim   func(Volume) error
 }
 
-func (volumeDiskStub) reserve(string) error    { return nil }
-func (d volumeDiskStub) create(v Volume) error { return d.provision(v) }
-func (d volumeDiskStub) ensure(v Volume) error { return d.verify(v) }
-func (d volumeDiskStub) remove(v Volume) error { return d.reclaim(v) }
-func (volumeDiskStub) path(id string) string   { return "/test/" + id }
+func (volumeDiskStub) reserve(string) error                    { return nil }
+func (d volumeDiskStub) create(v Volume) error                 { return d.provision(v) }
+func (d volumeDiskStub) ensure(v Volume, _ volumeAccess) error { return d.verify(v) }
+func (d volumeDiskStub) remove(v Volume) error                 { return d.reclaim(v) }
+func (volumeDiskStub) path(id string) string                   { return "/test/" + id }
 
 func volumeStore(t *testing.T, disk volumeDiskStub, limit int) *Sandboxes {
 	t.Helper()
@@ -133,7 +133,7 @@ func TestSlowVolumeIOAllowsIndependentWork(t *testing.T) {
 				case "create":
 					_, err = s.CreateVolume(req)
 				case "bind":
-					_, err = s.volumes.bind("sandbox", []VolumeMount{{VolumeID: a.ID, Path: "/mnt/a"}})
+					_, err = s.volumes.bind("sandbox", []VolumeMount{{VolumeID: a.ID, Path: "/mnt/a"}}, volumeWritable)
 				case "delete":
 					err = s.DeleteVolume(a.ID)
 				}
@@ -259,11 +259,11 @@ func (*volumeRecoveryBackend) Liveness(context.Context, string) (Liveness, error
 func (b *volumeRecoveryBackend) Owned(context.Context, string) ([]string, error) {
 	return slices.Collect(maps.Values(b.live)), nil
 }
-func (b *volumeRecoveryBackend) ResolveVolumeCreate(_ context.Context, sandbox, _ string) (string, error) {
+func (b *volumeRecoveryBackend) ResolvePendingCreate(_ context.Context, sandbox, _ string) (string, error) {
 	if id := b.live[sandbox]; id != "" {
 		return id, nil
 	}
-	return "", ErrVolumeCreateUnconfirmed
+	return "", ErrCreateUnconfirmed
 }
 func (b *volumeRecoveryBackend) Remove(_ context.Context, id string) error {
 	for sandbox, container := range b.live {
@@ -273,6 +273,91 @@ func (b *volumeRecoveryBackend) Remove(_ context.Context, id string) error {
 		}
 	}
 	return ErrNotFound
+}
+
+type volumeCreateProbe struct {
+	*volumeRecoveryBackend
+	observe func(string)
+}
+
+func (b *volumeCreateProbe) CreateWithCheckpoint(ctx context.Context, spec ContainerSpec, checkpoint CreateCheckpoint) (string, error) {
+	id := spec.Labels[SandboxIDLabelKey]
+	b.observe(id)
+	if err := checkpoint.SetPending(true); err != nil {
+		return "", err
+	}
+	b.observe(id)
+	return b.Create(ctx, spec)
+}
+
+func TestVolumeRecoveryAtCreateBoundary(t *testing.T) {
+	for _, phase := range []string{"preparing", "dispatching", "legacy"} {
+		t.Run(phase, func(t *testing.T) {
+			ok := func(Volume) error { return nil }
+			s := volumeStore(t, volumeDiskStub{ok, ok, ok}, 1)
+			runtime := &volumeRecoveryBackend{live: map[string]string{}}
+			var snapshots []storedSandbox
+			probe := &volumeCreateProbe{runtime, func(id string) {
+				var r storedSandbox
+				if err := s.journal.read(id+".json", &r); err != nil {
+					t.Fatal(err)
+				}
+				snapshots = append(snapshots, r)
+			}}
+			rules := DeploymentPolicy{MaxSandboxes: 1, MemoryMB: DefaultMemoryMB, Pids: DefaultPidsLimit, NanoCPUs: 1_000_000_000, Images: []string{DefaultImage}, Networks: []NetworkMode{NetworkNone}}
+			policy, err := NewPolicyBackend(probe, rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.backend = policy
+			v, err := s.CreateVolume(CreateVolumeRequest{SizeBytes: minVolumeBytes})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := CreateRequest{Mounts: []VolumeMount{{VolumeID: v.ID, Path: "/mnt/work"}}}
+			sb, err := s.Create(t.Context(), req)
+			if err != nil || len(snapshots) != 2 || snapshots[0].VolumeCreatePhase != volumePreparing || snapshots[1].VolumeCreatePhase != volumeDispatching {
+				t.Fatalf("durable create checkpoints: %+v, %v", snapshots, err)
+			}
+			record := snapshots[1]
+			switch phase {
+			case "preparing":
+				record = snapshots[0]
+			case "legacy":
+				record.VolumeCreatePhase = ""
+			}
+			if err := s.journal.write(sb.ID+".json", record); err != nil {
+				t.Fatal(err)
+			}
+			clear(runtime.live)
+			policy, err = NewPolicyBackend(runtime, rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted := New(policy, WithOwnerLabel("test"))
+			restarted.volumes = &volumes{disk: s.volumes.disk}
+			if err := restarted.Recover(t.Context(), s.journal, runtime); err != nil {
+				t.Fatal(err)
+			}
+			if phase != "preparing" {
+				restarted.runRemovalPass(t.Context())
+				if err := restarted.DeleteVolume(v.ID); CodeOf(err) != CodeVolumeInUse {
+					t.Fatalf("name miss released volume: %v", err)
+				}
+				if _, err := restarted.Create(t.Context(), CreateRequest{}); CodeOf(err) != CodeRateLimited {
+					t.Fatalf("name miss released capacity: %v", err)
+				}
+				runtime.live[sb.ID] = "late-container"
+				restarted.runRemovalPass(t.Context())
+			}
+			if policy.Usage().Sandboxes != 0 || len(runtime.live) != 0 {
+				t.Fatalf("unreclaimed capacity: %+v, containers %v", policy.Usage(), runtime.live)
+			}
+			if _, err := restarted.Create(t.Context(), req); err != nil {
+				t.Fatalf("cannot reuse original volume: %v", err)
+			}
+		})
+	}
 }
 
 func TestVolumeAttachmentSurvivesJournalFailure(t *testing.T) {

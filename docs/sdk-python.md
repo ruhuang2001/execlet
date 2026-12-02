@@ -110,6 +110,17 @@ retained key with the same command, `env`, `cwd`, and `stdin` returns that execu
 changing the timeout does not update its deadline. A different command, `env`,
 `cwd`, or `stdin` produces `idempotency_conflict`.
 
+If a start returns HTTP 502 identifying a retained execution, the command may
+already have run. The SDK reads `execution_id` from the error response, or
+`retained execution <id>` from a legacy daemon's message. A 503 that identifies
+an accepted execution is also evidence of a start. If a same-key retry fails
+(including a 409) or names another execution, `start_execution` preserves the
+first identified error, with its original status, `code` and `message`.
+`error.idempotency_key` is the key actually sent, including a generated key.
+Use `client.get_execution(error.execution.sandbox_id, error.execution.id)` to
+inspect the record rather than starting the command again. The attached `execution`
+provides identity, not a confirmed outcome. A first-attempt 409 keeps its usual meaning.
+
 `env` is a `dict[str, str]` added to the image's environment for this execution
 only, and `cwd` is an absolute working directory; `None` omits either. The
 [shared SDK contract](sdk.md) lists their limits and behavior, including exit
@@ -292,8 +303,9 @@ validation and transfer limits.
 
 ## Errors
 
-Operational SDK failures use `Error`. Its stable fields are `code`, `status_code`
-(0 for client-side failures), `execution`, `idempotency_key`, and `cause`.
+Operational SDK failures use `Error`. Its stable fields are `code`, `message`,
+`status_code` (0 for client-side failures), `execution`, `idempotency_key`,
+`resume_offset` (an absolute byte offset for `terminal_gap`, otherwise `None`), and `cause`.
 Python exception chaining preserves the underlying exception where available.
 Prefer checking `error.code` for exact classification. `error.matches(code)`
 also supports status and exit-code matching: status 404 matches `not_found`,
@@ -322,8 +334,8 @@ Outcome codes include `nonzero_exit`, `timeout`, `canceled`, `oom`,
 such as `not_found`, `unauthorized`, `busy`, and `invalid_state`, along with
 HTTP status. Unknown future termination reasons remain observable as errors in
 `exec` and `exec_stream`, never silent success. Exit code 137 alone does not
-mean OOM. When `execution` exists, it carries retained output and truncation
-metadata; start or transport failures may have none.
+mean OOM. Execution outcomes carry retained output and truncation metadata;
+a start or transport error may carry only the execution identity, or none.
 
 ## Retries
 
@@ -407,4 +419,16 @@ artifacts, not publication to a package index.
 ### Terminal, metadata and purge operations
 
 `stat_file(sandbox_id, path)` returns one FileEntry and checks `files.stat.v1`. A legacy 204 write returns `None`.
-`open_terminal(sandbox_id, *, rows=24, cols=80, command=None, cwd=None)` returns a terminal ID. Use `terminal_input`, `resize_terminal`, `stream_terminal` and `close_terminal` with that ID. `stream_terminal` yields bytes and supports an initial byte offset. These calls check `terminals.v1`; all accept a cancellation token. `destroy_sandbox(sandbox_id)` checks `sandbox.purge.v1` and removes retained records.
+`destroy_sandbox(sandbox_id)` checks `sandbox.purge.v1` and removes retained records.
+
+`open_terminal(sandbox_id, *, rows=24, cols=80, command=None, cwd=None)` returns a terminal ID.
+Use `terminal_input`, `resize_terminal`, `stream_terminal` and `close_terminal` with that ID.
+These calls check `terminals.v1`; all accept a cancellation token.
+
+`stream_terminal(sandbox_id, terminal_id, offset=0)` yields `bytes`. If the reader
+falls behind the retention window, iteration raises `Error(code="terminal_gap")`
+before yielding any bytes from the truncated frame. `error.resume_offset` is the
+absolute offset of the first retained byte, not an execution event ID. To skip
+the lost bytes, open a new iterator with `offset=error.resume_offset` (no `+1`).
+It starts with the retained bytes; if more output was evicted meanwhile, it reports
+the new gap instead.

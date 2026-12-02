@@ -9,7 +9,7 @@ import (
 
 func TestSSEReaderRejectsDataWithoutEvent(t *testing.T) {
 	for _, stream := range []string{
-		"data:",
+		"data:\n\n",
 		"data: {\"data\":\"x\"}\n\n",
 		"id: 7\ndata: {\"data\":\"x\"}\n\n",
 	} {

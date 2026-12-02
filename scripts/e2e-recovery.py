@@ -136,6 +136,54 @@ def start(daemon, base, payload):
     return base + "/executions/" + result["id"]
 
 
+def native_session(daemon, image, *, recoverable, deadline=0):
+    base, container = sandbox(daemon, image)
+    program = """
+import os, subprocess, sys
+from pathlib import Path
+child = subprocess.Popen(['sh', '-c', 'until test -f /tmp/release; do sleep .05; done'],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+Path('/tmp/session').write_text(f'{os.getpid()} {child.pid}')
+sys.exit(17)
+"""
+    path = start(daemon, base, {"command": ["python3", "-c", program], "timeout_seconds": deadline})
+    daemon.docker("exec", container, "sh", "-ec",
+                  'until test -s /tmp/session; do sleep .02; done; read leader child </tmp/session || :; '
+                  'while test -r /proc/$leader/stat && ! grep -q ") Z " /proc/$leader/stat; do sleep .02; done; '
+                  'test -d /proc/$child')
+    if recoverable:
+        assert request(daemon, "GET", path)["state"] == "running"
+        blocked = request(daemon, "POST", base + "/executions", {"command": ["true"]}, expected=409)
+        assert blocked["code"] == "busy", blocked
+        if not deadline:
+            daemon.docker("exec", container, "touch", "/tmp/release")
+    done = snapshot(daemon, path, lambda v: v["state"] == "completed")
+    assert (done["termination_reason"], done["exit_code"]) == ("timeout" if deadline else "exited", 17), done
+    request(daemon, "DELETE", base)
+    return {"held_slot_until_session_end": recoverable, "reason": done["termination_reason"], "exit_code": 17}
+
+
+def rediscovered_pid(daemon, image, state):
+    base, container = sandbox(daemon, image)
+    path = start(daemon, base, {"command": ["sleep", "120"], "timeout_ms": 120000})
+    before = request(daemon, "GET", path)
+    pid = before["pid"]
+    daemon.stop(crash=True)
+    record = state / (before["sandbox_id"] + "-" + before["id"] + ".json")
+    pending = json.loads(record.read_bytes())
+    assert pending["execution"].pop("pid") == pid > 0
+    record.write_text(json.dumps(pending))
+    daemon.start()
+    confirmed = request(daemon, "GET", base + "/commands/" + str(pid))["execution"]
+    assert confirmed["id"] == before["id"] and confirmed["state"] == "running"
+    daemon.stop(crash=True)
+    daemon.docker("rm", "-f", container)
+    daemon.start()
+    lost = request(daemon, "GET", path)
+    assert lost.get("pid") == pid and lost["termination_reason"] == "unknown" and lost["exit_code"] is None, lost
+    return {"execution_id": lost["id"], "recovered_pid": pid, "after_second_crash": lost["termination_reason"]}
+
+
 def output(records, stream):
     return "".join(r["data"]["data"] for r in records if r["type"] == stream)
 
@@ -366,8 +414,8 @@ for phase, blocks in (('small', 0), ('stdout', 512), ('stderr', 384), ('finish',
     if phase == 'small':
         sys.stderr.write('s' * 4096)
     elif blocks:
-        data = ''.join(chr(65 + i % 26) * 4096 for i in range(blocks))
-        getattr(sys, phase).write(data[:-1] + '!')
+        data = ('界🐚' * (blocks * 585)) + '!'
+        getattr(sys, phase).write(data)
     Path('/tmp/done-' + phase).touch()
 sys.exit(17)
 """
@@ -400,13 +448,14 @@ sys.exit(17)
         assert all(r["type"] == stream and r["id"] == cursor + i for i, r in enumerate(recovered[1:], 2))
         live = request(daemon, "GET", path)
         tail = output(recovered, stream)
-        expected = "".join(chr(65 + i % 26) * 4096 for i in range(blocks))[:-1] + "!"
+        expected = ("界🐚" * (blocks * 585) + "!").encode()
         totals[stream] += len(expected)
-        assert (1 << 20) - (32 << 10) < len(tail) <= 1 << 20 and tail == live[stream] == expected[-len(tail):]
-        assert live[stream + "_offset"] == totals[stream] - len(tail)
+        size = len(tail.encode())
+        assert (1 << 20) - (32 << 10) <= size <= 1 << 20 and tail == live[stream] and expected.endswith(tail.encode())
+        assert live[stream + "_offset"] == totals[stream] - size
         assert live["output_truncated"] and live[other] == "" and live[other + "_offset"] == totals[other]
         windows[stream] = {"before_cursor": cursor, "gap_id": marker["id"], "offline_bytes": len(expected),
-                           "retained_bytes": len(tail), "retained_sha256": hashlib.sha256(tail.encode()).hexdigest()}
+                           "retained_bytes": size, "retained_sha256": hashlib.sha256(tail.encode()).hexdigest()}
         last_read = recovered[-1]["id"]
 
     offline("finish")
@@ -438,12 +487,16 @@ def main():
                          "owner": daemon.owner})
         with daemon.running():
             evidence["legacy_managed_slot"] = legacy_lost_slot(daemon, image, root / "state", recoverable=False)
+            evidence["ordinary_session"] = native_session(daemon, image, recoverable=False)
             daemon.stop()
             daemon.args.append("-recover-running")
             daemon.start()
             caps = request(daemon, "GET", "/v1/capabilities")["capabilities"]
             assert {"execution.durable-output.v1", "execution.guest-recovery.v1"} <= set(caps)
             evidence["capabilities"] = caps
+            evidence["recoverable_session"] = native_session(daemon, image, recoverable=True)
+            evidence["session_deadline"] = native_session(daemon, image, recoverable=True, deadline=6)
+            evidence["rediscovered_pid"] = rediscovered_pid(daemon, image, root / "state")
             evidence["legacy_lost_slot"] = legacy_lost_slot(daemon, image, root / "state", recoverable=True)
             outage(daemon, image, evidence, root / "state")
             evidence["journal_tail"] = journal_tail(daemon, image, root / "state")

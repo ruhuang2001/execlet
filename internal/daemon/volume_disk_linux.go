@@ -93,7 +93,7 @@ func (d *linuxVolumeDisk) create(v Volume) error {
 	if err := os.Mkdir(d.path(v.ID), 0o700); err != nil {
 		return err
 	}
-	if err := d.ensure(v); err != nil {
+	if err := d.ensure(v, volumeWritable); err != nil {
 		return err
 	}
 	if err := os.Chmod(d.path(v.ID), 0o777); err != nil {
@@ -108,15 +108,15 @@ func (d *linuxVolumeDisk) create(v Volume) error {
 	return syncDirectory(d.dir)
 }
 
-func (d *linuxVolumeDisk) ensure(v Volume) error {
-	mounted, err := d.mounted(v)
+func (d *linuxVolumeDisk) ensure(v Volume, access volumeAccess) error {
+	mounted, err := d.mounted(v, access)
 	if mounted || err != nil {
 		return err
 	}
 	if err := volumeCommand(d.mount, "-t", "ext4", "-o", "loop,rw,nosuid,nodev", d.image(v.ID), d.path(v.ID)); err != nil {
 		return err
 	}
-	mounted, err = d.mounted(v)
+	mounted, err = d.mounted(v, access)
 	if err != nil {
 		return err
 	}
@@ -126,7 +126,7 @@ func (d *linuxVolumeDisk) ensure(v Volume) error {
 	return nil
 }
 
-func (d *linuxVolumeDisk) mounted(v Volume) (bool, error) {
+func (d *linuxVolumeDisk) mounted(v Volume, access volumeAccess) (bool, error) {
 	var image, dir, data unix.Stat_t
 	if err := unix.Lstat(d.image(v.ID), &image); err != nil {
 		return false, err
@@ -153,8 +153,8 @@ func (d *linuxVolumeDisk) mounted(v Volume) (bool, error) {
 	if err := unix.Statfs(d.path(v.ID), &fs); err != nil {
 		return false, err
 	}
-	if fs.Type != unix.EXT4_SUPER_MAGIC || fs.Flags&unix.ST_RDONLY != 0 || unix.Major(data.Dev) != 7 {
-		return false, errors.New("volume is not a writable loop-mounted ext4 filesystem")
+	if fs.Type != unix.EXT4_SUPER_MAGIC || unix.Major(data.Dev) != 7 {
+		return false, errors.New("volume is not a loop-mounted ext4 filesystem")
 	}
 	status, err := loopStatus(blockNumber(data.Dev))
 	if err != nil {
@@ -162,6 +162,9 @@ func (d *linuxVolumeDisk) mounted(v Volume) (bool, error) {
 	}
 	if status.Device != image.Dev || status.Inode != image.Ino || status.Offset != 0 || status.Sizelimit != 0 {
 		return false, errors.New("volume mount does not match its backing image")
+	}
+	if access == volumeWritable && fs.Flags&unix.ST_RDONLY != 0 {
+		return false, errors.New("volume filesystem is read-only")
 	}
 	return true, nil
 }
@@ -246,7 +249,7 @@ func (d *linuxVolumeDisk) removeOnce(v Volume) error {
 		return errors.New("cannot remove unexpected volume directory")
 	}
 	if _, err := os.Lstat(p); err == nil {
-		mounted, checkErr := d.mounted(v)
+		mounted, checkErr := d.mounted(v, volumeIdentity)
 		if checkErr != nil {
 			return checkErr
 		}

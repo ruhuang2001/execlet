@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -74,6 +74,10 @@ const controller = new AbortController();
 const events: AsyncIterable<Event> = client.streamExecution('sandbox', 'execution', { signal: controller.signal });
 const completion = client.streamExecution('sandbox', 'execution', async event => { if (event.type === 'stdout') event.data.toUpperCase(); });
 const outcome: Promise<ExecutionOutcome> = client.exec('sandbox', ['true']);
+function resumeTerminal(error: SandboxError): AsyncIterable<Uint8Array> {
+  if (error.code !== 'terminal_gap' || error.resumeOffset === undefined) throw error;
+  return client.streamTerminal('sandbox', 'terminal', { offset: error.resumeOffset });
+}
 function explain(value: ExecutionOutcome): string {
   switch (value.reason) {
     case 'unknown': return value.terminationReason ?? '';
@@ -81,10 +85,15 @@ function explain(value: ExecutionOutcome): string {
     default: { const unreachable: never = value; return unreachable; }
   }
 }
-void [events, completion, outcome, explain, SandboxError];
+void [events, completion, outcome, explain, resumeTerminal];
 `);
   const typesOutput = execFileSync(process.execPath, [resolve(root, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', '--target', 'ES2022', '--lib', 'ES2022,DOM,DOM.Iterable', 'contract.ts'], { cwd: consumer, encoding: 'utf8' });
   writeFileSync(resolve(out, 'installed-types.log'), typesOutput + 'PASS: installed tarball strict TypeScript contract\n');
+  const cases = readdirSync(resolve(root, 'tests')).filter(name => name.endsWith('.test.mjs'));
+  for (const name of cases) copyFileSync(resolve(root, 'tests', name), resolve(consumer, name));
+  const regressions = execFileSync(process.execPath, ['--test', ...cases], { cwd: consumer, encoding: 'utf8' });
+  writeFileSync(resolve(out, 'installed-regressions.log'), regressions);
+  results.push({ name: 'installed public API regressions', passed: true, files: cases });
   writeFileSync(resolve(consumer, 'smoke.mjs'), `
 import { Client } from '@execlet/sdk';
 import { writeFileSync } from 'node:fs';

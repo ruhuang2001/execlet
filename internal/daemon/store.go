@@ -88,8 +88,9 @@ type Sandboxes struct {
 
 	retryMu            sync.Mutex
 	reservationLive    map[string]bool
-	retryIDs           map[string]string
+	retryIDs           map[string]removalRetry
 	removalPassRunning bool
+	removalWorkers     sync.WaitGroup
 }
 
 const removalPassBudget = 2 * time.Second
@@ -108,7 +109,7 @@ func New(backend Backend, opts ...Option) *Sandboxes {
 		sleep:                sleepContext,
 		byID:                 make(map[string]*sandbox),
 		reservationLive:      make(map[string]bool),
-		retryIDs:             make(map[string]string),
+		retryIDs:             make(map[string]removalRetry),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -152,10 +153,11 @@ type sandbox struct {
 	protected bool
 	mu        sync.Mutex
 
-	id        string
-	container string
-	opts      sandboxOptions
-	createdAt time.Time
+	id                string
+	container         string
+	volumeCreatePhase volumeCreatePhase
+	opts              sandboxOptions
+	createdAt         time.Time
 
 	state        State
 	forgotten    bool
@@ -240,17 +242,14 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 	spec.Labels = map[string]string{OwnerLabelKey: s.owner, SandboxIDLabelKey: id}
 	returnStandby := func() {
 		if containerID != "" && pool != nil {
-			pool.mu.Lock()
-			key := keyOf(spec)
-			pool.ready[key] = append(pool.ready[key], containerID)
-			pool.mu.Unlock()
+			pool.putReady(keyOf(spec), containerID)
 		}
 	}
 	if err := s.reserve(id); err != nil {
 		returnStandby()
 		return Sandbox{}, err
 	}
-	spec.Mounts, err = s.volumes.bind(id, opts.mounts)
+	spec.Mounts, err = s.volumes.bind(id, opts.mounts, volumeWritable)
 	if err != nil {
 		s.confirmRemoval(id, "")
 		return Sandbox{}, err
@@ -265,6 +264,22 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 		lastActivity: now,
 		idempotency:  make(map[string]*execution),
 		running:      make(map[string]*execution),
+	}
+	var checkpoint CreateCheckpoint
+	if len(spec.Mounts) > 0 {
+		sb.volumeCreatePhase = volumePreparing
+		checkpoint = func(pending bool) error {
+			sb.mu.Lock()
+			defer sb.mu.Unlock()
+			if sb.state != StatePending {
+				return sb.invalidState()
+			}
+			sb.volumeCreatePhase = volumePreparing
+			if pending {
+				sb.volumeCreatePhase = volumeDispatching
+			}
+			return s.saveSandboxLocked(sb)
+		}
 	}
 
 	s.mu.Lock()
@@ -282,7 +297,7 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 		return Sandbox{}, err
 	}
 	if containerID == "" {
-		containerID, err = s.backend.Create(ctx, spec)
+		containerID, err = createWithCheckpoint(ctx, s.backend, spec, checkpoint)
 	} else {
 		var live Liveness
 		live, err = s.liveness(ctx, containerID)
@@ -291,6 +306,7 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 		}
 	}
 	sb.mu.Lock()
+	sb.volumeCreatePhase = ""
 	sb.container = containerID
 	if err != nil || sb.state != StatePending {
 		if persistErr := s.killLocked(sb, KillRequested); persistErr != nil && len(opts.mounts) > 0 {
@@ -710,7 +726,10 @@ func (s *Sandboxes) Shutdown(ctx context.Context) {
 		})
 	}
 	wg.Wait()
-	s.runRemovalPass(ctx)
+	if s.tryStartRemovalPass() {
+		s.runRemovalPass(ctx)
+		s.finishRemovalPass()
+	}
 
 	s.mu.Lock()
 	s.byID = make(map[string]*sandbox)

@@ -263,6 +263,7 @@ def main():
         uncertain = next((ex for ex in records if ex['id'] != sibling['id']), None)
         check(label + ' retained unknown prevents replay', repeat == 409 and len(records) == 2
               and uncertain is not None and uncertain['id'] in response['message']
+              and uncertain['id'] == response.get('execution_id') and 'execution_id' not in replay
               and uncertain['termination_reason'] == 'unknown' and uncertain['exit_code'] is None
               and uncertain['output_truncated'], dict(replay=replay, executions=records))
         lost = wait(sid, sibling['id'])

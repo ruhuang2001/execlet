@@ -31,6 +31,10 @@ Status: normative. Contract for `execletctl`. It is a thin layer over the [Go SD
 
 If your deployment allowlists only `python:3.12-alpine`, pass `--image python:3.12-alpine` to keep using it, or allow the exact new image reference linked above. Changing the client default does not change daemon policy.
 
+If a `shell` reader falls behind the retained PTY output, the CLI warns on
+stderr with the first available byte offset, then resumes there. It neither
+silently joins the two sides of a gap nor writes the warning to shell stdout.
+
 `run` flags: `--sandbox ID`, `--image`, `--memory MB`, `--max-concurrent-executions N`, `--pids-limit N`, `--nano-cpus N`, `--network bridge|filtered|none`, `--timeout S`, `--timeout-action kill|pause`, `--idle-timeout S`, `--idle-action kill|pause`, `--exec-timeout S`, `--env NAME=VALUE`, `--cwd DIR`, `--stdin-file FILE`, `--rm` (request cleanup of a sandbox created by this invocation). `--max-concurrent-executions` is a creation-only flag (1–8, default 1). Creation flags together with `--sandbox` are an error. `--rm` does not remove a sandbox supplied through `--sandbox`. Successful cleanup is quiet. If deletion fails or the reply does not confirm the requested sandbox is killed, the CLI prints `cleanup unconfirmed` with the sandbox ID on stderr. Stdout and exit status still report the command outcome. Retry cleanup with `execletctl kill ID`.
 
 `--env` and `--cwd` apply to the execution, not to the sandbox, so they are

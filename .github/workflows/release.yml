@@ -129,6 +129,11 @@ jobs:
             -C "$RUNNER_TEMP/release-smoke" "$cli" "$daemon"
           test "$("$RUNNER_TEMP/release-smoke/$cli" version)" = "${RELEASE_TAG#v}"
           test "$("$RUNNER_TEMP/release-smoke/$daemon" -version)" = "${RELEASE_TAG#v}"
+      - name: run documented examples from the versioned release archives
+        if: needs.validate.outputs.legacy_tag == ''
+        run: |
+          python3 scripts/release-preflight.py --dist dist --expect-version "${RELEASE_TAG#v}" \
+            --docs docs/quickstart.md --out "$RUNNER_TEMP/release-preflight.json"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ needs.resolve.outputs.tag }}

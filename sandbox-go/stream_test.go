@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -171,6 +172,130 @@ func TestStreamReconnectsFromLastEventID(t *testing.T) {
 	}
 	if n := f.count(http.MethodGet, "/v1/sandboxes/sbx_1/executions/exe_1/events"); n != 2 {
 		t.Errorf("%d stream attempts, want 2", n)
+	}
+}
+
+func TestObserveExecutionFromAttachCursor(t *testing.T) {
+	const events = "/v1/sandboxes/sbx_1/executions/exe_1/events"
+	for _, tc := range []struct {
+		name, tail string
+		malformed  bool
+	}{
+		{"cut JSON", "id: 10\nevent: stdout\ndata: {\"data\":", false},
+		{"cut ID", "id:", false},
+		{"valid JSON without separator", strings.TrimSuffix(sseFrame(10, EventComplete, completePayload("premature")), "\n"), false},
+		{"delimited bad JSON", sseFrame(10, EventStdout, `{"data":`), true},
+		{"delimited bad ID", "id: x\nevent: stdout\ndata: {\"data\":\"x\"}\n\n", true},
+		{"missing ID", "event: stdout\ndata: {\"data\":\"x\"}\n\n", true},
+		{"missing output", sseFrame(10, EventStdout, `{}`), true},
+		{"missing limit", sseFrame(10, EventTruncated, `{}`), true},
+		{"missing execution", sseFrame(10, EventComplete, `null`), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeServer(t)
+			f.setHandler(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/capabilities":
+					writeJSON(w, 200, map[string][]string{"capabilities": {"e2b.background.v1"}})
+				case "/v1/sandboxes/sbx_1/commands/7":
+					writeJSON(w, 200, CommandAttachment{Execution: Execution{SandboxID: "sbx_1", ID: "exe_1", State: "running"}, LastEventID: 8})
+				case events:
+					w.Header().Set("Content-Type", "text/event-stream")
+					last := r.Header.Get("Last-Event-ID")
+					if f.count(http.MethodGet, events) == 1 {
+						if last != "8" {
+							t.Errorf("initial Last-Event-ID = %q, want attach watermark 8", last)
+						}
+						_, _ = io.WriteString(w, sseFrame(8, EventStdout, `{"data":"history"}`)+sseFrame(9, EventStdout, `{"data":"one"}`)+tc.tail)
+						return
+					}
+					if last != "9" {
+						t.Errorf("reconnect Last-Event-ID = %q, want last complete ID 9", last)
+					}
+					_, _ = io.WriteString(w, sseFrame(9, EventStdout, `{"data":"one"}`)+sseFrame(10, EventStdout, `{"data":"two"}`)+sseFrame(11, EventComplete, completePayload("exe_1")))
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			})
+			c := f.client(t, 1)
+			attached, err := c.AttachCommand(t.Context(), "sbx_1", 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []uint64
+			var out strings.Builder
+			ex, err := c.ObserveExecutionFrom(t.Context(), attached.Execution.SandboxID, attached.Execution.ID, attached.LastEventID, func(event Event) error {
+				ids = append(ids, event.ID)
+				out.WriteString(event.Data)
+				return nil
+			})
+			requests := f.count(http.MethodGet, events)
+			if tc.malformed {
+				if e, ok := errors.AsType[*Error](err); !ok || e.Code != "stream" || requests != 1 || !slices.Equal(ids, []uint64{9}) {
+					t.Fatalf("malformed frame: err = %v, requests = %d, delivered IDs = %v", err, requests, ids)
+				}
+				return
+			}
+			if err != nil || ex == nil || ex.ID != "exe_1" || requests != 2 || !slices.Equal(ids, []uint64{9, 10, 11}) || out.String() != "onetwo" {
+				t.Fatalf("resume: ex = %+v, err = %v, requests = %d, IDs = %v, output = %q", ex, err, requests, ids, out.String())
+			}
+		})
+	}
+}
+
+func TestObserveExecutionFromCancellationIsLocal(t *testing.T) {
+	f := newFakeServer(t)
+	f.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("observation mutated remote work: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, sseFrame(9, EventStdout, `{"data":"ready"}`))
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := f.client(t, 1).ObserveExecutionFrom(ctx, "sbx_1", "exe_1", 8, func(Event) error { cancel(); return nil })
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrCanceled) {
+		t.Fatalf("local observation returned %v", err)
+	}
+}
+
+func TestStreamTerminalGapResumesAtRetainedBytes(t *testing.T) {
+	const resume uint64 = 1<<32 + 17
+	const events = "/v1/sandboxes/s/terminals/pty/events"
+	f := newFakeServer(t)
+	f.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/capabilities" {
+			writeJSON(w, 200, map[string][]string{"capabilities": {"terminals.v1"}})
+			return
+		}
+		if r.URL.Path != events || r.Method != http.MethodGet {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch last := r.Header.Get("Last-Event-ID"); last {
+		case "17":
+			_, _ = io.WriteString(w, sseFrame(19, EventStdout, `{"data":"T0s="}`)+sseFrame(resume+2, EventStdout, `{"data":"AP8=","truncated":true}`))
+		case fmt.Sprint(resume):
+			_, _ = io.WriteString(w, sseFrame(resume+2, EventStdout, `{"data":"AP8=","truncated":false}`))
+		default:
+			t.Errorf("unexpected terminal offset %q", last)
+		}
+		_, _ = io.WriteString(w, "event: closed\ndata: {}\n\n")
+	})
+	c := f.client(t, 2)
+	var out bytes.Buffer
+	err := c.StreamTerminal(t.Context(), "s", "pty", 17, &out)
+	gap, ok := errors.AsType[*Error](err)
+	if !ok || gap.Code != "terminal_gap" || gap.ResumeOffset != resume || out.String() != "OK" {
+		t.Fatalf("gap: err = %+v, output = %q", gap, out.Bytes())
+	}
+	if err := c.StreamTerminal(t.Context(), "s", "pty", gap.ResumeOffset, &out); err != nil || out.String() != "OK\x00\xff" || f.count(http.MethodGet, events) != 2 {
+		t.Fatalf("resume: err = %v, output = %q", err, out.Bytes())
 	}
 }
 

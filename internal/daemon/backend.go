@@ -67,6 +67,29 @@ type ContainerSpec struct {
 	Labels    map[string]string
 }
 
+type CreateCheckpoint func(mayHaveCreated bool) error
+
+func (c CreateCheckpoint) SetPending(pending bool) error {
+	if c == nil {
+		return nil
+	}
+	return c(pending)
+}
+
+func createWithCheckpoint(ctx context.Context, b Backend, spec ContainerSpec, checkpoint CreateCheckpoint) (string, error) {
+	if checkpoint != nil {
+		if staged, ok := b.(interface {
+			CreateWithCheckpoint(context.Context, ContainerSpec, CreateCheckpoint) (string, error)
+		}); ok {
+			return staged.CreateWithCheckpoint(ctx, spec, checkpoint)
+		}
+		if err := checkpoint(true); err != nil {
+			return "", err
+		}
+	}
+	return b.Create(ctx, spec)
+}
+
 type ExecSpec struct {
 	RecoveryToken    string
 	RecoveryDeadline *time.Time

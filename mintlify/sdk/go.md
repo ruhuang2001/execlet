@@ -193,6 +193,13 @@ only return ready volumes.
   SSE reconnects ignore it.
 - **Sandbox creation is never retried automatically.** `StartExecution` uses
   the supplied `IdempotencyKey` or generates one and keeps it across retries.
+  A failure after dispatch carries the key actually sent in
+  `Error.IdempotencyKey`, including a generated one.
+- If a start returns a 502 or 503 that identifies an execution and a same-key
+  retry then fails (for example with `409 invalid_state`), `StartExecution`
+  returns that first error, not the later rejection. `Error.Execution` carries
+  the sandbox and execution IDs, not an outcome. Call `GetExecution` with them
+  rather than starting the command under a new key.
 - Stream reconnects consume the same retry budget; received output does not
   reset it.
 - `CreateVolume` is not retried. `DeleteVolume` retries only an explicit HTTP

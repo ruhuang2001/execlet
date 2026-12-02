@@ -67,6 +67,11 @@ operations safe to repeat.
 Honor a positive `Retry-After` in seconds when present on a repeatable request;
 otherwise use backoff.
 
+A failed execution start can also include `execution_id` in the error body. A
+`502 backend_error` or `503 unavailable` with that field means the command may
+already have run. Inspect that execution instead of retrying with a new key.
+See [Idempotent starts](/concepts/execution#idempotent-starts).
+
 ## What SDKs do automatically
 
 The [Go](/sdk/go#retry-rules-worth-remembering), [Python](/sdk/python), and

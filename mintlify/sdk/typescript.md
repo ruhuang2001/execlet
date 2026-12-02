@@ -129,6 +129,13 @@ and keyed starts retry transport failures and 429/500/502/503/504.
 `min(2000ms, 200ms * 2^attempt)`, uniformly sampled between half and the full
 cap. A positive integer `Retry-After` overrides it; SSE reconnects ignore it.
 
+If a start returns a 502 or 503 that identifies an execution and a same-key
+retry fails or names a different execution, `startExecution` rejects with the
+original `code`, `statusCode` and `message`. The `SandboxError` carries
+`execution: { id, sandbox_id }` and the `idempotencyKey` actually sent. Query
+that execution instead of starting again with a new key. A 409 on the first
+response remains a 409.
+
 **Attempted once, never retried:** sandbox or volume creation, lifetime `PATCH`,
 and archive uploads. Their effects are not safely repeatable.
 

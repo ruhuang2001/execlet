@@ -276,6 +276,9 @@ jobs:
           HISTORICAL_REF: ${{ inputs.ref }}
         run: |
           if [ -n "$HISTORICAL_REF" ]; then COMMENT_BASE=$(git rev-parse HEAD^); fi
+          if [ -n "$COMMENT_BASE" ] && ! git cat-file -e "$COMMENT_BASE^{commit}"; then
+            git fetch --no-tags --depth=1 origin "$COMMENT_BASE"
+          fi
           make PYTHON=python comment-lint comment-lint-e2e
       - name: verify the Mintlify OpenAPI copy
         if: needs.profile.outputs.legacy_tag == ''

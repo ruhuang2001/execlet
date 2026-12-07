@@ -42,48 +42,7 @@ A nil `Config.HTTPClient` selects a client without a global timeout so streams c
 
 ## Methods
 
-All methods take a `context.Context` first and return typed results.
-
-```go
-CreateSandbox(ctx, CreateSandboxRequest) (*Sandbox, error)
-GetSandbox(ctx, sandboxID) (*Sandbox, error)
-ListSandboxes(ctx) ([]*Sandbox, error)
-PauseSandbox(ctx, sandboxID) (*Sandbox, error)
-ResumeSandbox(ctx, sandboxID) (*Sandbox, error)
-KillSandbox(ctx, sandboxID) (*Sandbox, error)
-
-CreateVolume(ctx, CreateVolumeRequest) (*Volume, error)
-GetVolume(ctx, volumeID) (*Volume, error)
-ListVolumes(ctx) ([]Volume, error)
-DeleteVolume(ctx, volumeID) error
-
-StartExecution(ctx, sandboxID, ExecuteRequest) (*Execution, error)
-StreamExecution(ctx, sandboxID, executionID, onEvent func(Event) error) (*Execution, error)
-ObserveExecution(ctx context.Context, sandboxID, executionID string) (*Execution, error)
-ObserveExecutionFrom(ctx context.Context, sandboxID, executionID string, lastEventID uint64, onEvent func(Event) error) (*Execution, error)
-GetExecution(ctx, sandboxID, executionID) (*Execution, error)
-ListExecutions(ctx, sandboxID) ([]*Execution, error)
-CancelExecution(ctx, sandboxID, executionID) (*Execution, error)
-Capabilities(ctx) ([]string, error)
-RequireCapability(ctx, capability string) error
-RequireCapabilities(ctx, capabilities ...string) error
-AttachCommand(ctx, sandboxID string, pid int) (*CommandAttachment, error)
-KillExecution(ctx, sandboxID, executionID string) (*CommandKill, error)
-
-Exec(ctx, sandboxID, command []string) (*Execution, error)
-ExecStream(ctx, sandboxID, command []string, onEvent func(Event) error) (*Execution, error)
-
-ListFiles(ctx, sandboxID, path string, options ListFilesOptions) (*FileList, error)
-ReadArchive(ctx, sandboxID, path string) ([]byte, error)
-WriteArchive(ctx, sandboxID, path string, data []byte) error
-ReadFile(ctx, sandboxID, path string) ([]byte, error)
-WriteFile(ctx, sandboxID, path string, data []byte) error
-WriteFileInfo(ctx, sandboxID, path string, data []byte) (*FileEntry, error)
-StatFile(ctx, sandboxID, path string) (*FileEntry, error)
-
-TerminalInput(ctx context.Context, sandboxID, terminalID string, data []byte) error
-StreamTerminal(ctx context.Context, sandboxID, terminalID string, offset uint64, output io.Writer) error
-```
+Run `go doc ./sandbox-go.Client` in the checkout for the complete method signatures in that revision.
 
 Optional request fields use pointers (`*int`, `*int64`, `*string`, or `*Action`)
 so that "unset" and an explicit zero value are distinct.

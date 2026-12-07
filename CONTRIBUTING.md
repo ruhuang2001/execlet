@@ -15,11 +15,7 @@ for Docker socket selection and running the service.
 
 ## Checks
 
-Run commands from the repository root. Use fresh artifact directories. Before
-implementing a behavior, name the wrong implementation it must reject and pick
-the cheapest layer that can observe it: a Go test for state machines and wire
-contracts, real Docker for runtime semantics. Add the failure to the suite's
-row in the [failure models](docs/testing/README.md). Existing checks remain gates:
+Run commands from the repository root. For runtime checks, use fresh artifact directories.
 
 ~~~sh
 make race
@@ -81,7 +77,7 @@ reference does not require an E2B Cloud account or key.
 
 ### Code comments
 
-Run `make comment-lint` to check changes against the merge base with `origin/main`. Use `COMMENT_BASE=<revision>` to select another base. The checker uses Python 3.10+ and installs its parsers into a local virtual environment. The same rule runs in `make lint` and CI. Existing comments can be removed incrementally. New or rewritten prose comments fail the check. Keep design rationale in an ADR and open issues for implementation compromises.
+Run `make comment-lint` locally; use `COMMENT_BASE=<revision>` to select another base.
 
 ### Coverage and CI
 
@@ -119,32 +115,9 @@ The build job checks release snapshots, including offline MCP acceptance.
 Use the [design](docs/design.md) for architecture and the [HTTP API](docs/api.md),
 [OpenAPI](api/openapi.yaml), [CLI](docs/cli.md), [Go](docs/sdk.md),
 [Python](docs/sdk-python.md), and [TypeScript](docs/sdk-typescript.md) references
-for public behavior. Update all affected surfaces together. Keep shared limits
-and lifecycle semantics in the HTTP contract; SDK guides should explain their
-own signatures, return values and recovery differences.
-
-Use `internal/wirejson` for the existing HTTP, SSE and Docker JSON contracts:
-it runs `encoding/json/v2` with v1 compatibility options so migration does not
-change nulls, omitted values, escaping or field matching. Use the v2 defaults
-for strict internal formats such as the policy and journal, not the wire options.
-
-Document implemented behavior, including failure and compatibility limits.
-Keep unimplemented ideas in [future directions](docs/future.md). Validate examples
-and links, and report only checks that actually ran. Before merging, test against
-the current base branch: separately passing changes can still conflict through
-shared handler signatures, schema inventories or SDK request models.
+for public behavior. [Future directions](docs/future.md) covers proposals.
 
 ## Commits
-
-Subjects use `type(scope): summary`, at most 72 characters. Scope is required,
-lowercase kebab-case; the summary starts lowercase. Supported types are `feat`,
-`fix`, `style`, `docs`, `refactor`, `test`, `chore`, `build`, and `ci`. Use `!`
-before the colon for breaking changes.
-
-~~~text
-feat(sdk): resume streams from the last event id
-docs(api): clarify concurrent execution outcomes
-~~~
 
 Run `make install-hooks` once to enable the tracked commit-message hook.
 `make check-commit` validates the latest commit.

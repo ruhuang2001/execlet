@@ -261,6 +261,12 @@ jobs:
         with:
           ref: ${{ env.CI_SOURCE }}
           fetch-depth: 0
+      - name: validate pull request commit subjects
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/check-commit-msg.sh "$BASE..$HEAD_SHA"
       - uses: actions/setup-python@v5
         if: needs.profile.outputs.guest == 'true'
         with:

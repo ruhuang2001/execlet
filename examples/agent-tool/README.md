@@ -137,12 +137,11 @@ from JSON.
 | canceled | Execution was canceled | Let the application decide whether to continue |
 | evicted | Container was stopped externally | Check the environment and recreate the sandbox if appropriate |
 | invalid_input | Code is empty | Supply code |
+| unknown | Execution or cancellation could not be confirmed | Inspect sandbox state before retrying |
 | unavailable | Busy sandbox or another service / SDK error not mapped separately | Check service, configuration, and authentication; apply the application's retry policy |
 
 Branch on outcome instead of guessing the cause from an error message.
-A hint is advisory; it does not trigger automatic retries. `ErrCancelUnconfirmed`
-and `ErrUnknown` are mapped to `unavailable`; the adapter does not preserve
-an unknown termination reason. The serialized result does not retain
+A hint is advisory; it does not trigger automatic retries. The serialized result does not retain
 the SDK's execution IDs or idempotency key. If your application needs to reconcile
 uncertain executions, retain that context at the SDK layer and verify cleanup
 before retrying work that may have side effects.

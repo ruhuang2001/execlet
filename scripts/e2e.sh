@@ -319,39 +319,56 @@ else
     "$(tr '\n' ' ' <"$OUT/network-bridge.out")" "eth0 or similar"
 fi
 
-if grep -qx '1024' "$OUT/hardening.out"; then
-  "$BIN/execletctl" run --image python:3.12-alpine -- python3 -c '
-import os, time
-kids = []
-try:
-    for _ in range(5000):
-        pid = os.fork()
-        if pid == 0:
-            time.sleep(3)
-            os._exit(0)
-        kids.append(pid)
-except OSError:
-    pass
-print(len(kids))
-' >"$OUT/fork.out" 2>"$OUT/fork.err"
-  code=$?
-  forks=$(tr -dc '0-9' <"$OUT/fork.out")
-  check "fork exit" "a fork bomb does not kill the command" "$code" "0"
-  if [ -n "$forks" ] && [ "$forks" -lt 2000 ]; then
-    pass "fork bounded"
-  else
-    fail "fork bounded" "fork bomb was not bounded by the pids limit" "${forks:-none}" "<2000"
-  fi
+pid_sandbox=$(sed -n 's/^sandbox: \(sbx_[a-z0-9]*\) (created;.*/\1/p' "$OUT/pids-request.err")
+if [[ $pid_sandbox =~ ^sbx_[a-z0-9]+$ ]] && grep -qx '128' "$OUT/pids-request.out"; then
+  "$BIN/execletctl" run --sandbox "$pid_sandbox" -- python3 -c '
+import errno, os
+from pathlib import Path
 
-  "$BIN/execletctl" run --image python:3.12-alpine -- \
-    sh -c 'for i in $(seq 1 20); do (true) & done; wait; echo slots-ok' \
-    >"$OUT/after-fork.out" 2>"$OUT/after-fork.err"
-  check "after-fork exit" "the sandbox still forks after the fork bomb" "$?" "0"
-  check "after-fork reaped" "orphaned children were reaped, slots released" \
-    "$(cat "$OUT/after-fork.out")" "slots-ok"
+cgroup = Path("/sys/fs/cgroup")
+assert (cgroup / "pids.max").read_text().strip() == "128"
+events = cgroup / "pids.events"
+before = events.read_text()
+kids = []
+for _ in range(128):
+    try:
+        pid = os.fork()
+    except OSError as exc:
+        if exc.errno != errno.EAGAIN:
+            raise
+        break
+    if pid == 0:
+        os._exit(0)
+    kids.append(pid)
+assert kids and events.read_text() != before, "fixture did not hit its PID limit"
+Path("/tmp/fork-pids").write_text(" ".join(map(str, kids)))
+print(len(kids), "children")
+' >"$OUT/fork.out" 2>"$OUT/fork.err"
+  check "fork bounded" "the sandbox hit its verified cgroup limit; see fork.err" "$?" "0"
+
+  "$BIN/execletctl" run --sandbox "$pid_sandbox" -- python3 -c '
+import os, time
+from pathlib import Path
+
+pids = Path("/tmp/fork-pids").read_text().split()
+assert pids
+deadline = time.monotonic() + 5
+while remaining := [p for p in pids if Path("/proc", p).exists()]:
+    if time.monotonic() >= deadline:
+        raise RuntimeError(f"children not reaped: {remaining}")
+    time.sleep(0.05)
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+assert os.waitpid(pid, 0) == (pid, 0)
+print(len(pids), "reaped; new child exited")
+' >"$OUT/after-fork.out" 2>"$OUT/after-fork.err"
+  check "after-fork reaped" "same sandbox reaped the recorded children and forked again; see after-fork.err" "$?" "0"
+  "$BIN/execletctl" kill "$pid_sandbox" >"$OUT/after-fork-cleanup.log" 2>&1
+  check "after-fork cleanup" "the PID fixture was removed" "$?" "0"
 else
-  fail "fork setup" "the pids limit was not observed, the destructive probe is skipped" \
-    "$(head -1 "$OUT/hardening.out")" "1024"
+  fail "fork setup" "missing sandbox identity or PID limit; pressure skipped" \
+    "$pid_sandbox $(cat "$OUT/pids-request.out")" "sandbox ID and limit 128"
 fi
 
 "$BIN/execletctl" run --image python:3.12-alpine -- python3 -c '

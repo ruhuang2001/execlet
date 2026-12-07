@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import tracemalloc
 import unittest
 from collections import deque
 from dataclasses import dataclass
@@ -212,10 +213,28 @@ class BackgroundCommandsTests(unittest.TestCase):
     def test_pinned_duration_conversion_via_public_api(self):
         with patch.object(Client, "get_capabilities", return_value=Capabilities(capabilities=["e2b.background.v1"])), \
                 patch.object(Client, "start_execution", return_value=Execution.from_dict(execution())) as start:
-            for seconds, milliseconds in ((0, 0), (1.25, 1250), (.00001, 1), (.0025, 2), (.0035, 4), (9223372036.854, 9223372036854)):
+            for seconds, milliseconds in ((0, 0), (1.25, 1250), (.00001, 1), (.0025, 2), (.0035, 4),
+                                          (9223372036.854, 9223372036854), (9223372036.8544, 9223372036854)):
                 handle = self.handle(timeout=seconds)
                 self.assertEqual(start.call_args.args[1].timeout_ms, milliseconds)
                 handle.disconnect()
+
+    def test_oversized_timeout_rejected_without_copying_the_integer(self):
+        timeout = 1 << (8 * 1024 * 1024)
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            with self.assertRaises(InvalidArgumentException):
+                self.sandbox.commands.run("true", timeout=timeout)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        self.assertLess(peak - baseline, timeout.bit_length() // 8)
+        self.assertEqual(self.http.records, [])
 
     def test_invalid_arguments_precede_all_requests(self):
         commands = self.sandbox.commands
@@ -225,7 +244,7 @@ class BackgroundCommandsTests(unittest.TestCase):
                         {"background": True, "on_stdout": lambda _: None}):
             with self.subTest(options=options), self.assertRaises(InvalidArgumentException):
                 commands.run("true", **options)
-        for timeout in (True, -1, float("nan"), float("inf"), -float("inf"), 9_223_372_037, 10**500, "1", None):
+        for timeout in (True, -1, float("nan"), float("inf"), -float("inf"), 9223372036.8546, 9_223_372_037, 10**500, "1", None):
             for call in (lambda: commands.run("true", timeout=timeout), lambda: commands.connect(PID, timeout=timeout)):
                 with self.subTest(timeout=timeout), self.assertRaises(InvalidArgumentException):
                     call()

@@ -325,7 +325,7 @@ as evidence that unsupported controls were enforced.
 | --- | --- |
 | Auth, lifecycle, files, keyed starts | Same HTTP behavior |
 | Replay cursor, de-duplication, total budget, jitter | Same guarantees; TypeScript uses fetch for Node and browsers |
-| Callback failures | TypeScript always wraps and never retries; Go has a documented typed-error caveat |
+| Callback failures | Both stop observation without retrying or canceling the command; Go returns the original callback error |
 | Completed outcomes | Go Exec returns outcome errors; TypeScript resolves a discriminated union |
 | Abort/context cleanup | Both use fresh five-second recovery; TypeScript also requires a terminal snapshot |
 | Stream consumption | Go callback; TypeScript async iterator plus async callback overload |

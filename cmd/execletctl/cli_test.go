@@ -193,11 +193,6 @@ func TestRunPrintsStatusLinesAndStreamsOutput(t *testing.T) {
 func TestRunWithExistingSandboxPrintsBareID(t *testing.T) {
 	h := newCLIHarness(t)
 	h.be.Programs["true"] = func(context.Context, []string) (string, string, int) { return "", "", 0 }
-	sb, err := h.be.Create(context.Background(), daemon.ContainerSpec{Image: "alpine:3.20", MemoryMB: 64})
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	_ = sb
 
 	created := h.invoke("run", "--", "true")
 	if created.code != 0 {
@@ -229,13 +224,11 @@ func firstSandboxID(t *testing.T, stderr string) string {
 	return ""
 }
 
-func TestRunExitCodesAndHints(t *testing.T) {
+func TestRunExitCodes(t *testing.T) {
 	cases := []struct {
-		name   string
-		code   int
-		want   int
-		hint   string
-		reason string
+		name string
+		code int
+		want int
 	}{
 		{name: "exit 1 passes through", code: 1, want: 1},
 		{name: "exit 42 passes through", code: 42, want: 42},
@@ -258,11 +251,7 @@ func TestRunExitCodesAndHints(t *testing.T) {
 	}
 }
 
-func TestRunOOMAndTimeoutHints(t *testing.T) {
-	h := newCLIHarness(t)
-	h.be.Streamers["oom"] = func(_ context.Context, _ func([]byte, []byte) error) int {
-		return 137
-	}
+func TestErrorHints(t *testing.T) {
 	if hintFor(&fakeOOM{}) != "increase --memory or reduce the command's memory use" {
 		t.Error("oom hint is missing")
 	}

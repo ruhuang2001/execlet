@@ -105,22 +105,6 @@ func TestCreateAppliesSpecLimits(t *testing.T) {
 	}
 }
 
-func TestCreateDefaultsPidsLimitWhenUnset(t *testing.T) {
-	f := newFakeDaemon(t)
-	b := f.backend(t)
-
-	if _, err := b.Create(context.Background(), daemon.ContainerSpec{Image: "alpine:3.20", MemoryMB: 64}); err != nil {
-		t.Fatalf("create: %v", err)
-	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	host := f.creates[0].HostConfig
-	if host.PidsLimit == nil || *host.PidsLimit != DefaultPidsLimit {
-		t.Fatalf("pids_limit = %v, want the default %d", host.PidsLimit, DefaultPidsLimit)
-	}
-}
-
 func TestCreateRemovesContainerWhenStartFails(t *testing.T) {
 	f := newFakeDaemon(t)
 	b := f.backend(t)

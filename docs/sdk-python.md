@@ -88,6 +88,13 @@ one lifetime operation: replace the deadline or extend without shortening it.
 `update_sandbox(id, request)` sends one PATCH, without automatic replay after an
 ambiguous response. See the [lifecycle contract](api.md) for state constraints.
 
+For a sandbox with a kill deadline, `update_sandbox` returns `409 invalid_state`
+at or after the deadline, including while paused. Pause and resume preserve an
+updated kill-policy deadline. With the pause policy, a paused update configures the
+next running interval. Set the sandbox timeout to zero to disable its deadline.
+A zero extension leaves it unchanged. Execution deadlines stay fixed.
+Durations in seconds must be in the range 0–9,223,372,036.
+
 ```python
 from execlet import CreateSandboxRequest, ExecuteRequest
 

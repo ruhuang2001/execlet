@@ -61,6 +61,13 @@ so that "unset" and an explicit zero value are distinct.
 These values are fixed at creation and returned on `Sandbox`. See the
 [HTTP contract](api.md#sandbox) for the remaining fields and timeout defaults.
 
+For a sandbox with a kill deadline, `UpdateSandbox` returns `409 invalid_state`
+at or after the deadline, including while paused. Pause and resume preserve an
+updated kill-policy deadline. With the pause policy, a paused update configures the
+next running interval. Set the sandbox timeout to zero to disable its deadline.
+A zero extension leaves it unchanged. Execution deadlines stay fixed.
+Durations in seconds must be in the range 0–9,223,372,036.
+
 ## Execution requests
 
 `ExecuteRequest` also carries the execution's environment, working directory,

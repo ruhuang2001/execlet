@@ -315,7 +315,7 @@ while True:
 """
     base, container = sandbox(daemon, image)
     path = start(daemon, base, {"command": ["python3", "-u", "-c", code], "timeout_seconds": 90})
-    before = snapshot(daemon, path, lambda value: value["stdout"].strip().isdigit())
+    before = snapshot(daemon, path, lambda value: re.fullmatch(r"[0-9]+\n", value["stdout"]))
     pid = before["stdout"].strip()
     with ThreadPoolExecutor(max_workers=1) as pool:
         cancel = pool.submit(request, daemon, "POST", path + "/cancel")
@@ -332,7 +332,10 @@ while True:
     daemon.start()
     done = snapshot(daemon, path, lambda v: v["state"] == "completed")
     assert done["id"] == before["id"] and done["termination_reason"] == "canceled", done
-    assert done["stdout"] == before["stdout"] and done["exit_code"] == 137, done
+    assert done["stdout"] == before["stdout"] and done["exit_code"] == 137, {
+        "before": before,
+        "done": done,
+    }
     request(daemon, "DELETE", base)
     return {"execution_id": done["id"], "guest_pid": int(pid), "term_observed": True,
             "guest_pid_exited_while_daemon_down": True, "termination_reason": done["termination_reason"],

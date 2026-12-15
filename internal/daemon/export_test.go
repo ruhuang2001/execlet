@@ -31,7 +31,9 @@ func (s *Sandboxes) RetainedBytesForTest() int {
 	total := 0
 	for _, sb := range s.sandboxesInCreationOrder() {
 		if sb.mu.TryLock() {
-			total += sb.retainedBytesLocked()
+			for _, ex := range sb.executions {
+				total += ex.retained()
+			}
 			sb.mu.Unlock()
 		}
 	}

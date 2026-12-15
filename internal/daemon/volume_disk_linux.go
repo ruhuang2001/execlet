@@ -19,6 +19,15 @@ type linuxVolumeDisk struct {
 	mount string
 }
 
+func syncDirectory(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return f.Sync()
+}
+
 func openVolumeDisk(stateDir string) (volumeDisk, error) {
 	if os.Geteuid() != 0 {
 		return nil, errors.New("volumes require a privileged local Linux daemon")

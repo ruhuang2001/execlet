@@ -183,7 +183,7 @@ Pausing freezes every process in the sandbox, including a running execution, whi
 
 ### Lifetime timeout
 
-- With `timeout_action: kill`, the deadline is `created_at + timeout_seconds` and keeps counting while paused. At the deadline the sandbox is killed with `kill_reason: timeout`, and a running execution ends with reason `timeout`.
+- With `timeout_action: kill`, the initial deadline is `created_at + timeout_seconds`. An updated absolute deadline survives manual or idle pause, resume and restart. At the deadline the sandbox is killed with `kill_reason: timeout`, and a running execution ends with reason `timeout`.
 - With `timeout_action: pause`, the deadline only counts while `running`. At the deadline the sandbox is paused. Every transition to `running` (explicit or automatic resume) sets a fresh deadline `now + timeout_seconds`. Without this, an automatic resume would immediately expire again.
 - `expires_at` always shows the current deadline.
 
@@ -337,7 +337,7 @@ Request (all fields optional):
 
 ### `GET /v1/sandboxes`
 
-`200 {"sandboxes": [Sandbox, ...]}`, newest first. Killed sandboxes stay in the list as records; the server keeps at most 64 of them, oldest dropped first (see [limits](#limits)).
+`200 {"sandboxes": [Sandbox, ...]}`, newest first. Killed sandboxes stay in the list as records; the server targets 64 of them, oldest dropped first (see [limits](#limits)). Busy records can delay eviction. Records with active executions or unconfirmed cleanup are protected.
 
 ### `GET /v1/sandboxes/{sandbox_id}`
 
@@ -351,19 +351,28 @@ one field, and sending both is `400 invalid_request`.
 
 - `{"timeout_seconds": n}` replaces the deadline with now plus `n`, so it may
   shorten or lengthen it. `0` removes the deadline and means "run until killed",
-  matching the create-time meaning. A later resume re-arms the new value.
+  matching the create-time meaning. Only the pause policy starts a fresh interval on resume.
 - `{"extend_seconds": n}` keeps the later of the current deadline and now plus
   `n`, so it can only ever extend. This is the rule a reconnecting client uses;
   `0` is a no-op rather than an unbounded lifetime.
 
 `200` Sandbox. A pending or killed sandbox is `409 invalid_state`; a paused one
-is updated in place without resuming. Negative values are `400 invalid_request`.
+is updated in place without resuming. Lifetime, extension, idle and execution
+timeouts in seconds accept 0–9,223,372,036. Values outside that range return
+`400 invalid_request`.
 An update never changes an execution's own deadline, and it cannot revive an
-expired sandbox.
+expired sandbox. For `timeout_action: kill`, PATCH returns `409 invalid_state`
+once `now >= expires_at`, even before the periodic reaper observes the deadline.
+An expired `timeout_action: pause` sandbox that is still running can still be
+updated before the reaper pauses it; once paused, its deadline is cleared and
+the update can change the configured interval for the next resume.
 
 ### `POST /v1/sandboxes/{sandbox_id}/pause`, `POST /v1/sandboxes/{sandbox_id}/resume`
 
 No body. `200` Sandbox. Idempotent per the transition table.
+If the runtime reports a pause error after applying the pause, the daemon checks
+container liveness and persists the confirmed paused state before returning the
+backend error. Query the sandbox state after an ambiguous `502` response.
 
 ### `DELETE /v1/sandboxes/{sandbox_id}`
 

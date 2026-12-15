@@ -11,16 +11,6 @@ func backendCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, BackendCallTimeout)
 }
 
-func (sb *sandbox) dueTimeout(now time.Time) (reason KillReason, ok bool) {
-	if sb.opts.timeoutSeconds > 0 && sb.deadlined(now) {
-		return KillTimeout, true
-	}
-	if idle := sb.idleFor(now); idle >= 0 && idle >= time.Duration(sb.opts.idleTimeoutSeconds)*time.Second {
-		return KillIdleTimeout, true
-	}
-	return "", false
-}
-
 func (sb *sandbox) dueExecutionTimeout(now time.Time) (*execution, bool) {
 	for _, ex := range sb.running {
 		ex.mu.Lock()
@@ -37,6 +27,8 @@ func (sb *sandbox) dueExecutionTimeout(now time.Time) (*execution, bool) {
 }
 
 func (s *Sandboxes) Reap(ctx context.Context) {
+	started := time.Now()
+	defer s.metrics.observe("execlet_reap_seconds", started)
 	s.mu.Lock()
 	order := append([]*sandbox(nil), s.order...)
 	s.mu.Unlock()
@@ -74,36 +66,15 @@ func (s *Sandboxes) reapOne(ctx context.Context, sb *sandbox, now time.Time) {
 		return
 	}
 
-	action := sb.opts.timeoutAction
-	if reason == KillIdleTimeout {
-		action = sb.opts.idleTimeoutAction
-	}
-
-	switch action {
+	switch sb.timeoutAction(reason) {
 	case ActionPause:
 		if sb.state != StateRunning {
 			return
 		}
-		callCtx, cancel := backendCtx(ctx)
-		err := s.backend.Pause(callCtx, sb.container)
-		cancel()
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				_ = s.killLocked(sb, KillEvicted)
-				s.confirmRemoval(sb.id, sb.container)
-				return
-			}
-			if liveness, livenessErr := s.liveness(ctx, sb.container); livenessErr == nil &&
-				liveness == LivenessPaused {
-				sb.state = StatePaused
-				sb.expiresAt = nil
-				sb.dirty = true
-			}
-			return
+		if err := s.pauseLocked(ctx, sb, now); errors.Is(err, ErrNotFound) {
+			_ = s.killLocked(sb, KillEvicted)
+			s.confirmRemoval(sb.id, sb.container)
 		}
-		sb.state = StatePaused
-		sb.expiresAt = nil
-		sb.dirty = true
 	case ActionKill:
 		_ = s.terminateLocked(ctx, sb, reason)
 	}
@@ -386,11 +357,14 @@ func (s *Sandboxes) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
+		case tickedAt := <-tick.C:
+			passStarted := time.Now()
+			s.metrics.observeDuration("execlet_reaper_schedule_delay_seconds", passStarted.Sub(tickedAt))
 			s.Reap(ctx)
 			s.EvictSweep(ctx)
 			s.retryRemovals(ctx)
 			s.prune()
+			s.metrics.observe("execlet_reaper_pass_seconds", passStarted)
 		}
 	}
 }

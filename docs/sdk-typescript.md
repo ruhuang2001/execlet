@@ -114,6 +114,13 @@ execution env overrides it for that invocation. Neither is echoed in metadata.
 `UpdateSandboxRequest` accepts exactly one of `timeout_seconds` (replace) and
 `extend_seconds` (extend without shortening). `updateSandbox` sends one PATCH,
 without replaying a relative deadline after uncertainty.
+
+For a sandbox with a kill deadline, `updateSandbox` returns `409 invalid_state`
+at or after the deadline, including while paused. Pause and resume preserve an
+updated kill-policy deadline. With the pause policy, a paused update configures the
+next running interval. Set the sandbox timeout to zero to disable its deadline.
+A zero extension leaves it unchanged. Execution deadlines stay fixed.
+Durations in seconds must be in the range 0–9,223,372,036.
 See the [resource contract](api.md#sandbox) for defaults
 and accepted values. `ExecuteRequest` requires `command` and optionally takes
 `idempotency_key`, `timeout_seconds`, `env`, `cwd`, and `stdin`. Omitted or zero

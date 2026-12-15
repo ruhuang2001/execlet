@@ -199,3 +199,35 @@ class Daemon:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"{self.owner}: containers still present: {remaining}")
             time.sleep(0.2)
+
+
+def request(daemon, method, path, body=None, *, expected=200, with_status=False):
+    conn = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=30)
+    headers = {"Authorization": "Bearer " + daemon.api_key}
+    if isinstance(body, bytes):
+        headers["Content-Type"] = "application/octet-stream"
+    elif body is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(body).encode()
+    try:
+        conn.request(method, path, body, headers)
+        response = conn.getresponse()
+        data = response.read()
+        statuses = expected if isinstance(expected, tuple) else (expected,)
+        if response.status not in statuses:
+            raise AssertionError((method, path, response.status, data[:500]))
+        value = json.loads(data) if data else None
+        return (response.status, value) if with_status else value
+    finally:
+        conn.close()
+
+
+def wait_for(daemon, path, predicate, timeout=15, interval=0.05):
+    deadline = time.monotonic() + timeout
+    latest = None
+    while time.monotonic() < deadline:
+        latest = request(daemon, "GET", path)
+        if predicate(latest):
+            return latest
+        time.sleep(interval)
+    raise TimeoutError((path, str(latest)[:500]))

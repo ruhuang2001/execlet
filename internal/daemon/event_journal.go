@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -64,46 +66,62 @@ func (l *eventLog) retainedCheckpoint() eventCheckpoint {
 }
 
 func (w *eventJournal) checkpoint(cp eventCheckpoint) error {
-	j := w.store
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.failure != nil {
-		return j.failure
-	}
-	j.failure = w.checkpointLocked(cp)
-	return j.failure
-}
-
-func (w *eventJournal) checkpointLocked(cp eventCheckpoint) error {
-	cp.Version, cp.Name = 1, w.name
-	data, err := json.Marshal(cp)
+	lock, err := w.store.lockFile(w.name, waitCheckpoint)
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	if err := w.store.replaceLocked(w.name, data); err != nil {
+	defer lock.Unlock()
+	err = w.checkpointFileLocked(cp)
+	w.store.setFailure(err)
+	return err
+}
+
+func (w *eventJournal) checkpointFileLocked(cp eventCheckpoint) error {
+	cp.Version, cp.Name = 1, w.name
+	var size int
+	err := w.store.replaceFileLocked(w.name, func(f *os.File) error {
+		var writer io.Writer = f
+		var buffer *bufio.Writer
+		if len(cp.Events) > 64 {
+			buffer = bufio.NewWriterSize(f, 128<<10)
+			writer = buffer
+		}
+		encoder := jsontext.NewEncoder(writer)
+		if err := json.MarshalEncode(encoder, cp); err != nil {
+			return err
+		}
+		size = int(encoder.OutputOffset())
+		if buffer != nil {
+			return buffer.Flush()
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	w.size, w.changes = len(data), 0
+	w.size, w.changes = size, 0
 	return nil
 }
 
 func (w *eventJournal) append(l *eventLog, change outputChange) (err error) {
 	j := w.store
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.failure != nil {
-		return j.failure
+	lock, err := j.lockFile(w.name, waitAppend)
+	if err != nil {
+		return err
 	}
-	defer func() { j.failure = err }()
+	defer lock.Unlock()
+	defer func() { j.setFailure(err) }()
 	data, err := json.Marshal(change)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
 	if w.size+len(data) > maxEventJournalBytes || w.changes >= 2*MaxOutputEvents {
-		if err := w.checkpointLocked(l.retainedCheckpoint()); err != nil {
+		if err := w.checkpointFileLocked(l.retainedCheckpoint()); err != nil {
 			return err
+		}
+		if j.metrics != nil {
+			j.metrics.journalCheckpoints.Add(1)
 		}
 	}
 	f, err := os.OpenFile(filepath.Join(j.dir, w.name), os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0)
@@ -111,9 +129,10 @@ func (w *eventJournal) append(l *eventLog, change outputChange) (err error) {
 		return err
 	}
 	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
+		err = j.syncFile(f, syncAppend)
 	}
-	if err := errors.Join(err, f.Close()); err != nil {
+	err = errors.Join(err, f.Close())
+	if err != nil {
 		return err
 	}
 	w.size += len(data)
@@ -164,6 +183,7 @@ func (j *Journal) readEventLogs(entries []os.DirEntry, executions map[string][]s
 }
 
 func (l *eventLog) restoreEvents(events []Event, stdoutOffset, stderrOffset int64, truncated bool) {
+	previous := l.retained
 	l.indexed, l.retained, l.outputEvents, l.nextID = 0, 0, 0, 0
 	l.stdout.Reset()
 	l.stderr.Reset()
@@ -181,6 +201,9 @@ func (l *eventLog) restoreEvents(events []Event, stdoutOffset, stderrOffset int6
 		case EventComplete:
 			l.complete = true
 		}
+	}
+	if l.metrics != nil {
+		l.metrics.retainedOutput.Add(int64(l.retained - previous))
 	}
 }
 

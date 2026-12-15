@@ -42,6 +42,7 @@ type eventLog struct {
 	stderr                     strings.Builder
 	indexed                    int
 	onFirstOutput              func()
+	metrics                    *metrics
 	journal                    *eventJournal
 	failure                    error
 }
@@ -129,6 +130,9 @@ func (l *eventLog) dropOutputLocked(i int) {
 		return
 	}
 	l.retained -= len(ev.Data)
+	if l.metrics != nil {
+		l.metrics.retainedOutput.Add(-int64(len(ev.Data)))
+	}
 	ev.Data = nil
 	l.outputEvents--
 }
@@ -185,6 +189,9 @@ func (l *eventLog) appendOutputLocked(kind EventType, data []byte) {
 	l.appendLocked(Event{Type: kind, Data: bytes.Clone(data)})
 	l.outputEvents++
 	l.retained += len(data)
+	if l.metrics != nil {
+		l.metrics.retainedOutput.Add(int64(len(data)))
+	}
 }
 
 func runeBoundary(chunk []byte, limit int) int {

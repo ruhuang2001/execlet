@@ -293,8 +293,8 @@ func (r CreateRequest) resolve() (sandboxOptions, error) {
 		opts.memoryMB = *r.MemoryMB
 	}
 	if r.TimeoutSeconds != nil {
-		if *r.TimeoutSeconds < 0 {
-			return sandboxOptions{}, errorf(CodeInvalidRequest, "timeout_seconds must not be negative")
+		if !validTimeoutSeconds(*r.TimeoutSeconds) {
+			return sandboxOptions{}, errorf(CodeInvalidRequest, "timeout_seconds must be within the supported duration range")
 		}
 		opts.timeoutSeconds = *r.TimeoutSeconds
 	}
@@ -305,8 +305,8 @@ func (r CreateRequest) resolve() (sandboxOptions, error) {
 		opts.timeoutAction = *r.TimeoutAction
 	}
 	if r.IdleTimeoutSeconds != nil {
-		if *r.IdleTimeoutSeconds < 0 {
-			return sandboxOptions{}, errorf(CodeInvalidRequest, "idle_timeout_seconds must not be negative")
+		if !validTimeoutSeconds(*r.IdleTimeoutSeconds) {
+			return sandboxOptions{}, errorf(CodeInvalidRequest, "idle_timeout_seconds must be within the supported duration range")
 		}
 		opts.idleTimeoutSeconds = *r.IdleTimeoutSeconds
 	}

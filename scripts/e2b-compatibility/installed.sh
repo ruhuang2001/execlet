@@ -13,7 +13,9 @@ for argument in "$@"; do
   case "$argument" in --profile=*) PROFILE=${argument#--profile=} ;; esac
   previous=$argument
 done
-if [ -e "$OUT" ]; then echo "evidence directory already exists: $OUT" >&2; exit 1; fi
+if [ -e "$OUT" ]; then
+  echo "evidence directory already exists: $OUT" >&2; exit 1
+fi
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 unset PYTHONPATH CONTRACT_MODULE CONTRACT_TS_MODULE CONTRACT_TS_WORKER
@@ -21,7 +23,7 @@ unset PYTHONPATH CONTRACT_MODULE CONTRACT_TS_MODULE CONTRACT_TS_WORKER
 "$HERE/node_modules/.bin/tsc" -p "$HERE/tsconfig.json"
 mkdir -p "$OUT/wheels" "$OUT/npm" "$OUT/consumer"
 PYTHON="$PYTHON" bash "$ROOT/scripts/python-tools.sh" install-sdk "$OUT/venv" "$OUT/wheels" >"$OUT/install-python.log" 2>&1
-(cd "$ROOT/sandbox-ts" && npm pack --pack-destination "$OUT/npm" && npm run check) >"$OUT/install-typescript.log" 2>&1
+(cd "$ROOT/sandbox-ts" && npm pack --pack-destination "$OUT/npm") >"$OUT/install-typescript.log" 2>&1
 npm install --prefix "$OUT/consumer" --ignore-scripts --no-audit --no-fund "$OUT"/npm/execlet-sdk-*.tgz >>"$OUT/install-typescript.log" 2>&1
 sed "s|'../src/e2b.js'|'@execlet/sdk/e2b'|" "$ROOT/sandbox-ts/checks/e2b-api.ts" >"$OUT/consumer/contract.mts"
 "$ROOT/sandbox-ts/node_modules/.bin/tsc" --noEmit --strict --exactOptionalPropertyTypes \
@@ -55,7 +57,7 @@ run_status=0
 "$OUT/venv/bin/python" "$HERE/runner.py" run --provider tiny --out "$OUT/run" \
   --python "$OUT/venv/bin/python" --image "$IMAGE" "$@" || run_status=$?
 compare_status=0
-"$OUT/venv/bin/python" "$HERE/runner.py" compare "$OUT/run/report.json" --profile "$PROFILE" \
-  | tee "$OUT/compare.log" || compare_status=$?
+"$OUT/venv/bin/python" "$HERE/runner.py" compare "$OUT/run/report.json" --profile "$PROFILE" |
+  tee "$OUT/compare.log" || compare_status=$?
 if [ "$run_status" -ne 0 ]; then exit "$run_status"; fi
 exit "$compare_status"

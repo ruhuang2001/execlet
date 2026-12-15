@@ -19,8 +19,12 @@ output and a `.meta.txt` file under `$ARTIFACTS/bench`. For uncommitted work,
 compare the source digests as well as the commit. The comparison checks the
 benchmark names and repetition counts, harness digest, Go settings, CPU,
 host and temporary filesystem before running the pinned `benchstat`.
-A missing or partial run fails comparison. Use a normal Go build. The
-shared CI runner only publishes the measurements.
+A missing or partial run fails comparison. Use a normal Go build. The nightly
+workflow compares the default branch with its parent and publishes the
+measurements without enforcing latency thresholds. Run `make guest-idle-bench`
+to measure Docker inspections and PTY echo latency locally. For a dedicated
+host, `python3 scripts/e2e-guest-idle.py --server bin/execletd --out idle.json --verify`
+requires fewer than six inspections per second and median echo below 40 ms.
 
 | Measurement | Interpretation |
 | --- | --- |

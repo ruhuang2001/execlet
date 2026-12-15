@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Callable,Iterator
+from collections.abc import Callable, Iterator
 from typing import NoReturn
 
 from ._api import SandboxAPI
@@ -12,7 +12,7 @@ from ._cancel import CancellationToken, _Cancellation
 from ._errors import Error, outcome_error
 from ._models import Event, ExecuteRequest, Execution
 from ._stream import read_event, read_frame
-from ._transport import _StartAttempts, _backoff, _sleep, _status_error
+from ._transport import _backoff, _sleep, _StartAttempts, _status_error
 
 
 class Client(SandboxAPI):
@@ -49,15 +49,16 @@ class Client(SandboxAPI):
                             if not isinstance(truncated, bool):
                                 raise ValueError("truncated must be a boolean")
                         except (ValueError, KeyError, TypeError) as err:
-                            raise Error(
-                                "stream", "invalid terminal frame", cause=err
-                            ) from err
+                            raise Error("stream", "invalid terminal frame", cause=err) from err
                         if truncated:
                             first_retained = event_id - len(data)
                             if first_retained <= offset:
                                 raise Error("stream", "invalid truncated terminal offset")
-                            raise Error("terminal_gap", f"terminal output was lost; resume at byte {first_retained}",
-                                        resume_offset=first_retained)
+                            raise Error(
+                                "terminal_gap",
+                                f"terminal output was lost; resume at byte {first_retained}",
+                                resume_offset=first_retained,
+                            )
                         offset = event_id
                         yield data
         except _Cancellation as err:
@@ -73,7 +74,10 @@ class Client(SandboxAPI):
         return self.exec_stream(sandbox_id, command, cancel=cancel)
 
     def exec_stream(
-        self, sandbox_id: str, command: list[str], *,
+        self,
+        sandbox_id: str,
+        command: list[str],
+        *,
         on_event: Callable[[Event], None] | None = None,
         on_stdout: Callable[[str], None] | None = None,
         on_stderr: Callable[[str], None] | None = None,
@@ -81,8 +85,12 @@ class Client(SandboxAPI):
     ) -> Execution:
         started = self.start_execution(sandbox_id, ExecuteRequest(command=command), cancel=cancel)
         execution = self.stream_execution(
-            sandbox_id, started.id, on_event=on_event, on_stdout=on_stdout,
-            on_stderr=on_stderr, cancel=cancel,
+            sandbox_id,
+            started.id,
+            on_event=on_event,
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+            cancel=cancel,
         )
         error = outcome_error(execution)
         if error is not None:
@@ -90,7 +98,10 @@ class Client(SandboxAPI):
         return execution
 
     def stream_execution(
-        self, sandbox_id: str, execution_id: str, *,
+        self,
+        sandbox_id: str,
+        execution_id: str,
+        *,
         on_event: Callable[[Event], None] | None = None,
         on_stdout: Callable[[str], None] | None = None,
         on_stderr: Callable[[str], None] | None = None,
@@ -109,8 +120,10 @@ class Client(SandboxAPI):
                     headers["Last-Event-ID"] = str(cursor)
                 try:
                     with self._exchange(
-                        "GET", self._execution_path(sandbox_id, execution_id) + "/events",
-                        headers=headers, cancel=cancel,
+                        "GET",
+                        self._execution_path(sandbox_id, execution_id) + "/events",
+                        headers=headers,
+                        cancel=cancel,
                     ) as response:
                         if response.status != 200:
                             raise _status_error(response.status, response.read())
@@ -124,9 +137,12 @@ class Client(SandboxAPI):
                                 cursor = event.id
                                 continue
                             if event.execution is not None and (
-                                event.execution.id != execution_id or event.execution.sandbox_id != sandbox_id
+                                event.execution.id != execution_id
+                                or event.execution.sandbox_id != sandbox_id
                             ):
-                                raise Error("stream", "complete event identifies a different execution")
+                                raise Error(
+                                    "stream", "complete event identifies a different execution"
+                                )
                             try:
                                 if on_event is not None:
                                     on_event(event)
@@ -148,22 +164,30 @@ class Client(SandboxAPI):
                         raise
                     if attempt == self._max_retries:
                         raise Error(
-                            "stream", "stream reconnect budget exhausted",
-                            status_code=exc.status_code, cause=exc,
+                            "stream",
+                            "stream reconnect budget exhausted",
+                            status_code=exc.status_code,
+                            cause=exc,
                         ) from exc
                 _sleep(_backoff(attempt), cancel)
         except _Cancellation as exc:
             if not cancel_remote:
                 raise Error(
-                    "wait_timeout", "stopped waiting; remote execution was not canceled",
-                    execution=Execution(id=execution_id, sandbox_id=sandbox_id), cause=exc,
+                    "wait_timeout",
+                    "stopped waiting; remote execution was not canceled",
+                    execution=Execution(id=execution_id, sandbox_id=sandbox_id),
+                    cause=exc,
                 ) from exc
             return self._cancel_remote(sandbox_id, execution_id, cause=exc)
         raise Error("stream", "stream ended without completion")
 
     def _cancel_remote(
-        self, sandbox_id: str, execution_id: str | None, *,
-        request: ExecuteRequest | None = None, cause: BaseException | None = None,
+        self,
+        sandbox_id: str,
+        execution_id: str | None,
+        *,
+        request: ExecuteRequest | None = None,
+        cause: BaseException | None = None,
         start: _StartAttempts | None = None,
     ) -> NoReturn:
         """Recover and confirm under one fresh five-second total deadline."""
@@ -187,18 +211,29 @@ class Client(SandboxAPI):
                 _sleep(0.05, cleanup)
                 snapshot = self.get_execution(sandbox_id, execution_id, cancel=cleanup)
             reason = execution.termination_reason
-            if execution.state != "completed" or reason not in {"canceled", "timeout", "oom", "evicted", "exited"} or (
-                reason == "exited" and execution.exit_code is None
+            if (
+                execution.state != "completed"
+                or reason not in {"canceled", "timeout", "oom", "evicted", "exited"}
+                or (reason == "exited" and execution.exit_code is None)
             ):
-                raise Error("backend_error", "cancellation snapshot did not confirm a known terminal outcome")
+                raise Error(
+                    "backend_error",
+                    "cancellation snapshot did not confirm a known terminal outcome",
+                )
         except (Error, _Cancellation) as exc:
             if not execution.id and start and start.retained:
                 execution = start.retained.execution
             raise Error(
-                "cancel_unconfirmed", "could not confirm that remote execution stopped",
-                execution=execution, idempotency_key=key, cause=exc,
+                "cancel_unconfirmed",
+                "could not confirm that remote execution stopped",
+                execution=execution,
+                idempotency_key=key,
+                cause=exc,
             ) from exc
         raise Error(
-            "canceled", "caller canceled; remote execution is terminal",
-            execution=execution, idempotency_key=key, cause=cause,
+            "canceled",
+            "caller canceled; remote execution is terminal",
+            execution=execution,
+            idempotency_key=key,
+            cause=cause,
         )

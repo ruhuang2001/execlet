@@ -70,6 +70,7 @@ def _decode_event(event_id, event_type, data):
     except (ValueError, UnicodeError, Error) as exc:
         raise Error("stream", "invalid event payload", cause=exc) from exc
 
+
 def read_event(response):
     event_id, event_type, data = read_frame(response)
     if event_id is None:

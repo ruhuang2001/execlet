@@ -20,9 +20,15 @@ RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 class Error(Exception):
     def __init__(
-        self, code: str, message: str = "", *, status_code: int = 0,
-        execution: Execution | None = None, idempotency_key: str = "",
-        cause: BaseException | None = None, resume_offset: int | None = None,
+        self,
+        code: str,
+        message: str = "",
+        *,
+        status_code: int = 0,
+        execution: Execution | None = None,
+        idempotency_key: str = "",
+        cause: BaseException | None = None,
+        resume_offset: int | None = None,
     ):
         self.code = code
         self.message = message or "sandbox: " + code
@@ -31,6 +37,7 @@ class Error(Exception):
         self.idempotency_key = idempotency_key
         self.cause = cause
         self.resume_offset = resume_offset
+        self._dispatched = False
         super().__init__(self.message)
         if cause is not None:
             self.__cause__ = cause
@@ -48,8 +55,10 @@ class Error(Exception):
             return self.status_code == 404
         if code == ERR_UNAUTHORIZED:
             return self.status_code == 401
-        return code == ERR_NONZERO_EXIT and self.execution is not None and (
-            self.execution.exit_code is not None and self.execution.exit_code != 0
+        return (
+            code == ERR_NONZERO_EXIT
+            and self.execution is not None
+            and (self.execution.exit_code is not None and self.execution.exit_code != 0)
         )
 
 

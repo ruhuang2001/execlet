@@ -107,6 +107,11 @@ The compatibility surface is wider than the Go API:
 
 Prefer a new optional field or a new operation over changing an existing one. The server ignores unknown request fields, so a newer client can talk to an older server; the old server simply does not act on the new field. The client must therefore not assume a field took effect, and must document which contract version it needs. Old clients keep working against a new server because responses only gain fields.
 
+The TypeScript check rejects new required members on existing public interfaces,
+including response types. Consumers can construct those types in fixtures and
+adapters, so a new required member can break compilation. Add optional members
+when extending an existing interface.
+
 Current SDKs check authenticated `/v1/capabilities` before nonempty env/cwd/stdin,
 explicit concurrency, managed deadlines, directory listings and archive transfers.
 Missing support returns `incompatible_server` before the operation; basic

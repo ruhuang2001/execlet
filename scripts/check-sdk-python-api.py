@@ -86,20 +86,45 @@ def preserves_signature(before, after, owner=""):
     return all(param[2] is not None for param in added)
 
 
-def dataclass_options(node, name):
+def dataclass_options(node, name, aliases):
     target = node.func if isinstance(node, ast.Call) else node
-    if ast.unparse(target) not in {name, f"dataclasses.{name}"}:
+    root, dot, attr = ast.unparse(target).partition(".")
+    if aliases.get(root, root) + dot + attr != f"dataclasses.{name}":
         return None
     return {item.arg: item.value for item in getattr(node, "keywords", ())}
 
 
-def option(options, key, default):
-    return ast.literal_eval(options[key]) if key in options else default
+def dataclass_init(node, fields, module):
+    aliases = {}
+    constants = {}
+    for statement in module.body:
+        if statement is node:
+            break
+        if isinstance(statement, ast.ImportFrom) and statement.module == "dataclasses":
+            for item in statement.names:
+                aliases[item.asname or item.name] = f"dataclasses.{item.name}"
+        elif isinstance(statement, ast.Import):
+            for item in statement.names:
+                if item.name == "dataclasses":
+                    aliases[item.asname or item.name] = item.name
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    constants[target.id] = statement.value
 
+    def option(options, key, default):
+        if key not in options:
+            return default
+        value = options[key]
+        if isinstance(value, ast.Name):
+            value = constants.get(value.id)
+        if isinstance(value, ast.Constant) and isinstance(value.value, bool):
+            return value.value
+        raise ValueError(f"cannot resolve {node.name} dataclass {key}={ast.unparse(options[key])}")
 
-def dataclass_init(node, fields):
     for decorator in node.decorator_list:
-        options = dataclass_options(decorator, "dataclass")
+        options = dataclass_options(decorator, "dataclass", aliases)
         if options is not None:
             break
     else:
@@ -115,17 +140,19 @@ def dataclass_init(node, fields):
             kw_only = True
             continue
         value = member.value
-        args = dataclass_options(value, "field") if isinstance(value, ast.Call) else None
+        args = dataclass_options(value, "field", aliases) if isinstance(value, ast.Call) else None
         if args is None:
             args = {}
         else:
-            value = args.get("default", args.get("default_factory"))
+            value = args.get("default")
         if annotation.split("[", 1)[0] in {"ClassVar", "typing.ClassVar"} or not option(
             args, "init", True
         ):
             fields[name] = None
             continue
         default = ast.unparse(value) if value is not None else None
+        if "default_factory" in args:
+            default = ("default_factory", ast.unparse(args["default_factory"]))
         fields[name] = (option(args, "kw_only", kw_only), (name, annotation, default))
 
     if not option(options, "init", True):
@@ -179,7 +206,7 @@ def class_surface(module_name, node, modules, visited):
             for target in member.targets:
                 if isinstance(target, ast.Name) and not target.id.startswith("_"):
                     members[target.id] = ast.unparse(member)
-    constructor = dataclass_init(node, fields)
+    constructor = dataclass_init(node, fields, modules[module_name])
     if constructor is not None and "__init__" not in local_methods:
         methods["__init__"] = [constructor]
     methods.update(local_methods)
@@ -353,8 +380,12 @@ def main():
     failures = []
     for module, filename in [("execlet", "__init__.py"), ("execlet.e2b", "e2b.py")]:
         path = "sandbox-python/src/execlet/" + filename
-        before = exported_surface(baseline, path)
-        after = exported_surface(current, path)
+        try:
+            before = exported_surface(baseline, path)
+            after = exported_surface(current, path)
+        except ValueError as exc:
+            failures.append(f"{module}: {exc}")
+            continue
         failures.extend(compatibility_errors(*before, *after, module))
         for name, binding in after[1].items():
             if binding["kind"] == "unresolved":

@@ -85,7 +85,7 @@ shell-check: quality-tools
 	PATH="$(CURDIR)/.tools/bin:$$PATH" BASE="$(CHECK_BASE)" bash scripts/check-shell.sh
 
 actionlint: quality-tools
-	.tools/bin/actionlint .github/workflows/*.yml
+	PATH="$(CURDIR)/.tools/bin:$$PATH" actionlint .github/workflows/*.yml
 
 api-compatibility: quality-tools typescript $(QUALITY_DEPS)
 	$(PYTHON) -B scripts/check-api-compatibility.py --baseline "$(API_BASELINE)" --out "$(ARTIFACTS)/compatibility"

@@ -17,7 +17,7 @@ updates:
         patterns:
           - '*'
   - package-ecosystem: npm
-    directories: ["/sandbox-ts", "/scripts/e2b-compatibility"]
+    directories: ["/sandbox-ts", "/scripts/e2b-compatibility", "/examples/playwright"]
     schedule:
       interval: weekly
     groups:

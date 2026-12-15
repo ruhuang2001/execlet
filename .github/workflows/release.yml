@@ -175,7 +175,7 @@ jobs:
           cmp dist/checksums.txt "$download/checksums.txt"
           (cd "$download" && sha256sum -c --strict checksums.txt)
           gh release view "$RELEASE_TAG" --json body --jq .body > "$RUNNER_TEMP/release-notes.md"
-          printf '\n\nPublished by [GitHub Actions](%s/%s/actions/runs/%s) from `%s`.\n' \
+          printf "\n\nPublished by [GitHub Actions](%s/%s/actions/runs/%s) from \`%s\`.\n" \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$RELEASE_SHA" \
             >> "$RUNNER_TEMP/release-notes.md"
           gh release edit "$RELEASE_TAG" --verify-tag --draft=false --latest \

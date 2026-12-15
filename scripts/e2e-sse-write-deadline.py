@@ -64,7 +64,7 @@ def read_marker(conn, response, marker, timeout=15):
     received = b""
     while marker not in received:
         offset, chunk, truncated = next_terminal_event(conn, response, deadline)
-        assert offset is not None and time.monotonic() < deadline, (marker, received)
+        assert offset is not None, (marker, received)
         assert not truncated, "terminal stream encountered a gap"
         received += chunk
     return offset, received

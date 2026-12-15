@@ -86,15 +86,83 @@ def preserves_signature(before, after, owner=""):
     return all(param[2] is not None for param in added)
 
 
+def dataclass_options(node, name):
+    target = node.func if isinstance(node, ast.Call) else node
+    if ast.unparse(target) not in {name, f"dataclasses.{name}"}:
+        return None
+    return {item.arg: item.value for item in getattr(node, "keywords", ())}
+
+
+def option(options, key, default):
+    return ast.literal_eval(options[key]) if key in options else default
+
+
+def dataclass_init(node, fields):
+    for decorator in node.decorator_list:
+        options = dataclass_options(decorator, "dataclass")
+        if options is not None:
+            break
+    else:
+        return None
+
+    kw_only = option(options, "kw_only", False)
+    for member in node.body:
+        if not isinstance(member, ast.AnnAssign) or not isinstance(member.target, ast.Name):
+            continue
+        name = member.target.id
+        annotation = ast.unparse(member.annotation)
+        if annotation in {"KW_ONLY", "dataclasses.KW_ONLY"}:
+            kw_only = True
+            continue
+        value = member.value
+        args = dataclass_options(value, "field") if isinstance(value, ast.Call) else None
+        if args is None:
+            args = {}
+        else:
+            value = args.get("default", args.get("default_factory"))
+        if annotation.split("[", 1)[0] in {"ClassVar", "typing.ClassVar"} or not option(
+            args, "init", True
+        ):
+            fields[name] = None
+            continue
+        default = ast.unparse(value) if value is not None else None
+        fields[name] = (option(args, "kw_only", kw_only), (name, annotation, default))
+
+    if not option(options, "init", True):
+        return None
+    positional = [("self", "", None)]
+    keyword = {}
+    for name, field in fields.items():
+        if field is None:
+            continue
+        keyword_only, parameter = field
+        if keyword_only:
+            keyword[name] = parameter
+        else:
+            positional.append(parameter)
+    return {
+        "positional": positional,
+        "positional_only": 0,
+        "keyword": keyword,
+        "vararg": None,
+        "kwarg": None,
+        "async": False,
+        "binding": [],
+        "returns": "None",
+    }
+
+
 def class_surface(module_name, node, modules, visited):
     members = {}
     methods = {}
+    fields = {}
     bases = tuple(ast.unparse(base) for base in node.bases)
     for base in bases:
         inherited = resolve_binding(module_name, base, modules, visited)
         if inherited and inherited.get("kind") == "class":
             members.update(inherited["members"])
             methods.update(inherited["methods"])
+            fields = {**inherited["fields"], **fields}
     local_methods = {}
     for member in node.body:
         if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -111,8 +179,17 @@ def class_surface(module_name, node, modules, visited):
             for target in member.targets:
                 if isinstance(target, ast.Name) and not target.id.startswith("_"):
                     members[target.id] = ast.unparse(member)
+    constructor = dataclass_init(node, fields)
+    if constructor is not None and "__init__" not in local_methods:
+        methods["__init__"] = [constructor]
     methods.update(local_methods)
-    return {"kind": "class", "bases": bases, "members": members, "methods": methods}
+    return {
+        "kind": "class",
+        "bases": bases,
+        "members": members,
+        "methods": methods,
+        "fields": fields,
+    }
 
 
 def module_key(path: str) -> str:

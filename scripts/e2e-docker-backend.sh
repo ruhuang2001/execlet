@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
-out=${1:-artifacts}
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=${1:-$root/artifacts}
 mkdir -p "$out"
+out=$(cd "$out" && pwd)
+cd "$root"
 make agent
 if [ -z "${SANDBOX_E2B_IMAGE:-}" ]; then
   SANDBOX_E2B_IMAGE=$(printf 'FROM alpine:3.20\nUSER 1000:1000\n' | docker build -q -)

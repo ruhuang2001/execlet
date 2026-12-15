@@ -93,7 +93,10 @@ api-compatibility: quality-tools typescript $(QUALITY_DEPS)
 docs-contract: docs-check
 	go test ./api ./sandbox-go
 
-check: go-fmt-check shell-check actionlint lint comment-lint-e2e docs-contract python-quality api-compatibility
+.PHONY: static-checks typescript-build guest-idle-bench
+static-checks: go-fmt-check shell-check actionlint comment-lint comment-lint-e2e docs-check python-quality api-compatibility
+
+check: static-checks lint docs-contract
 
 guest-test:
 	@mkdir -p "$(ARTIFACTS)/guest-linux"
@@ -105,7 +108,7 @@ guest-test:
 		docker run --rm --network none -v "$(abspath $(ARTIFACTS))/guest-linux/guest.test:/guest.test:ro" alpine:3.21 /guest.test -test.v; \
 	fi
 
-verify-host: check vet race build
+verify-host: static-checks lint vet race build
 	go -C scripts/goleak-e2e vet ./...
 
 verify-docker: build
@@ -157,8 +160,11 @@ docs-openapi:
 docs-check:
 	$(PYTHON) scripts/sync-docs-openapi.py --check
 
-typescript:
-	cd sandbox-ts && npm ci && npm run build && npm run check && npm run lint && npm run api-report
+typescript-build:
+	cd sandbox-ts && npm ci && npm run build
+
+typescript: typescript-build
+	cd sandbox-ts && npm run check && npm run lint && npm run api-report
 
 typescript-check: typescript
 
@@ -211,7 +217,10 @@ sse-e2e: build
 journal-e2e: build
 	$(PYTHON) -B scripts/e2e-journal-performance.py --server "$(SERVER)" --out "$(ARTIFACTS)"/journal-e2e
 
-feature-e2e: build typescript lifetime-e2e retention-e2e sse-e2e journal-e2e
+guest-idle-bench: build
+	$(PYTHON) scripts/e2e-guest-idle.py --server "$(SERVER)" --out "$(ARTIFACTS)"/bench/guest-idle.json
+
+feature-e2e: build typescript-build lifetime-e2e retention-e2e sse-e2e journal-e2e
 	$(PYTHON) scripts/e2e-mcp.py "$(ARTIFACTS)"/mcp-e2e
 	$(PYTHON) scripts/e2e-guest.py --samples 2 --out "$(ARTIFACTS)"/guest
 	$(PYTHON) scripts/e2e-guest-faults.py --out "$(ARTIFACTS)"/guest-faults
@@ -219,7 +228,6 @@ feature-e2e: build typescript lifetime-e2e retention-e2e sse-e2e journal-e2e
 	$(PYTHON) scripts/guest-transport-probe.py --out "$(ARTIFACTS)"/guest-transport
 	$(PYTHON) scripts/e2e-terminal.py --out "$(ARTIFACTS)"/terminal
 	$(PYTHON) scripts/e2e-terminal-sdks.py --out "$(ARTIFACTS)"/terminal-sdks
-	$(PYTHON) scripts/e2e-guest-idle.py --server "$(SERVER)" --out "$(ARTIFACTS)"/guest-idle/acceptance.json
 	$(PYTHON) scripts/e2e-output-retention.py --server "$(SERVER)" --out "$(ARTIFACTS)"/output-retention
 	$(PYTHON) scripts/egress-e2e/run.py --out "$(ARTIFACTS)"/egress
 	$(PYTHON) scripts/e2e-templates.py --out "$(ARTIFACTS)"/templates

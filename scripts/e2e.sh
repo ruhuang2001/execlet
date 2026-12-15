@@ -18,13 +18,8 @@ RESULTS=$OUT/results.txt
 failures=0
 server_pid=""
 stream_pid=""
-concurrency_pid=""
 
 cleanup() {
-  if [ -n "$concurrency_pid" ]; then
-    kill "$concurrency_pid" 2>/dev/null
-    wait "$concurrency_pid" 2>/dev/null
-  fi
   [ -n "$stream_pid" ] && kill "$stream_pid" 2>/dev/null
   if [ -n "$server_pid" ]; then
     kill "$server_pid" 2>/dev/null
@@ -79,26 +74,10 @@ check "python-image" "default code sandbox can use uv offline and still has pip;
 python3 -B "$ROOT/scripts/e2e-cli-cleanup.py" "$BIN/execletctl" "$SANDBOX_DOMAIN" "$OUT/cli-cleanup" >"$OUT/cli-cleanup.log" 2>&1
 check "cli-cleanup" "command outcome and cleanup diagnostics; see $OUT/cli-cleanup.log" "$?" "0"
 
-if [ -z "${SANDBOX_E2B_IMAGE:-}" ]; then
-  SANDBOX_E2B_IMAGE=$(printf 'FROM alpine:3.20\nUSER 1000:1000\n' | docker build -q -) || exit 1
-  export SANDBOX_E2B_IMAGE
-fi
-
 python3 -B "$ROOT/scripts/e2e-concurrency/test_runner.py" -v >"$OUT/concurrency-runner.log" 2>&1
 check "concurrency-runner" "direct HTTP and failure cleanup; see $OUT/concurrency-runner.log" "$?" "0"
-python3 -E "$ROOT/scripts/e2e-concurrency/run.py" "$SANDBOX_DOMAIN" "$OUT/concurrency.json" >"$OUT/concurrency.log" 2>&1 &
-concurrency_pid=$!
-
-(cd "$ROOT" && go test -race -tags docker ./internal/dockerbackend -run '^TestReal' -count=1 -v) >"$OUT/docker-backend.log" 2>&1
-check "docker-backend" "pause, eviction, OOM, env, cwd and name-conflict semantics; see $OUT/docker-backend.log" "$?" "0"
-contains "non-root stdin" "private staging, exact input and cleanup" "$OUT/docker-backend.log" "--- PASS: TestRealNonRootPrivateStdin "
-for t in TestRealCounterAdvancesAcrossPause TestRealExternalKillIsEvicted TestRealOOMIsOOM TestRealWorkingDirectoryIsPhysical TestRealEnvironmentSurvivesTheShell TestRealCommandPathWithEqualsIsNotAnAssignment TestRealWrapperDoesNotShadowImageVariables TestRealCreateNameConflict; do
-  contains "$t ran" "test ran without skipping" "$OUT/docker-backend.log" "--- PASS: $t "
-done
-
-wait "$concurrency_pid"
+python3 -E "$ROOT/scripts/e2e-concurrency/run.py" "$SANDBOX_DOMAIN" "$OUT/concurrency.json" >"$OUT/concurrency.log" 2>&1
 check "concurrency" "admission, lifecycle, retention and outcomes; see $OUT/concurrency.log" "$?" "0"
-concurrency_pid=""
 
 python3 "$ROOT/scripts/e2e-env/run.py" "$SANDBOX_DOMAIN" "$OUT/env-contract.json" >"$OUT/env-contract.log" 2>&1
 check "env-contract" "bounds, replay identity, secrecy and isolation; see $OUT/env-contract.log" "$?" "0"

@@ -27,7 +27,7 @@ Use Go 1.27, golangci-lint 2.15.0, Python 3.11+ and Node 22.19+ for the
 combined checks. Python 3.10 is still supported by the installed SDK.
 Prepare `alpine:3.20`, `alpine:3.21` and `python:3.12-alpine` in the local
 engine. Allow registry access for the pinned CLI Python image, image
-fixtures and platform checks. The core suite builds a non-root stdin fixture
+fixtures and platform checks. The Docker backend suite builds a non-root stdin fixture
 from `alpine:3.20` unless `SANDBOX_E2B_IMAGE` selects an existing one.
 Missing Docker prevents the required suites from running. The optional
 privileged Linux checks report `not_run` and a reason where the prerequisites
@@ -136,8 +136,9 @@ CI also runs `make goleak-e2e` and `make browser-e2e` on the guest runner.
 The build job checks release snapshots, including offline MCP acceptance.
 [Versioning](docs/versioning.md) covers tagged releases.
 
-`scripts/e2e.sh` also runs the real Docker backend tests
-(`go test -tags docker ./internal/dockerbackend -run '^TestReal'`).
+`make verify-docker` runs `scripts/e2e-docker-backend.sh` after the core suite.
+CI runs it on the stdin runner so the Docker race tests do not compete with
+the core suite's timed pause, resume and idle checks.
 When invoking Go directly, set `SANDBOX_E2B_IMAGE` for `TestRealNonRootPrivateStdin`.
 The core suite runs all Go `TestLive` cases except `TestLiveStdin`, which
 runs with the raw HTTP and CLI checks in `scripts/e2e-stdin.sh`.

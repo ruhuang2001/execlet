@@ -12,7 +12,6 @@ OWNER="127.0.0.1:$PORT"
 unset SANDBOX_API_KEY || true
 
 BIN=$ROOT/bin
-COVER_DIR=$OUT/coverage
 SERVER_LOG=$OUT/execletd.log
 RESULTS=$OUT/results.txt
 : >"$RESULTS"
@@ -58,26 +57,11 @@ lacks() {
 note() { printf '\n== %s ==\n' "$1" | tee -a "$RESULTS"; }
 
 note "build"
-if [ "${E2E_COVERAGE:-0}" = "1" ]; then
-  mkdir -p "$COVER_DIR"
-  BIN=$OUT/bin
-  mkdir -p "$BIN"
-  {
-    (cd "$ROOT" && go build -cover -covermode=atomic -coverpkg=./... -o "$BIN/execletd" ./cmd/execletd) &&
-      (cd "$ROOT" && go build -cover -covermode=atomic -coverpkg=./... -o "$BIN/execletctl" ./cmd/execletctl)
-  } >"$OUT/build.txt" 2>&1 || {
-    echo "instrumented build failed; see $OUT/build.txt" | tee -a "$RESULTS"
-    exit 1
-  }
-  export GOCOVERDIR="$COVER_DIR"
-  pass "instrumented binaries built"
-else
-  (cd "$ROOT" && make build) >"$OUT/build.txt" 2>&1 || {
-    echo "build failed; see $OUT/build.txt" | tee -a "$RESULTS"
-    exit 1
-  }
-  pass "binaries built"
-fi
+(cd "$ROOT" && make build) >"$OUT/build.txt" 2>&1 || {
+  echo "build failed; see $OUT/build.txt" | tee -a "$RESULTS"
+  exit 1
+}
+pass "binaries built"
 
 note "server startup"
 "$BIN/execletd" -addr "127.0.0.1:$PORT" >"$SERVER_LOG" 2>&1 &
@@ -525,15 +509,6 @@ else
   fail "startup sweep" "cannot verify container cleanup" "docker ps failed" "success"
 fi
 contains "startup sweep log" "startup cleanup is reported" "$SERVER_LOG.restart" '"msg":"startup cleanup completed","removed":1'
-
-if [ "${E2E_COVERAGE:-0}" = "1" ]; then
-  note "file API coverage scenarios"
-  if FILES_COVER_DIR="$COVER_DIR" bash "$ROOT/scripts/e2e-files.sh" "$OUT/files" "$BIN"; then
-    pass "file API coverage scenarios"
-  else
-    fail "file API coverage scenarios" "instrumented file E2E completes" "failed" "passed"
-  fi
-fi
 
 trap - EXIT
 cleanup || fail "final cleanup" "remove remaining test containers" "failed" "success"

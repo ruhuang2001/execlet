@@ -39,17 +39,6 @@ def main():
                 "-v", f"{ROOT}/internal/dockerbackend/guestbin/guest-linux-{arch}:/guest:ro",
                 "-v", f"{Path(__file__).with_name('relay.py').resolve()}:/relay.py:ro",
                 IMAGE, "timeout", "15", "python3", "/relay.py", "/guest")
-        coverage = os.environ.get("GOCOVERDIR")
-        coverage_flags = (
-            [
-                "-v",
-                f"{Path(coverage).resolve()}:/coverage",
-                "-e",
-                "GOCOVERDIR=/coverage",
-            ]
-            if coverage
-            else []
-        )
         subprocess.run(
             ["go", "build", "-o", work / "execletd", "./cmd/execletd"],
             cwd=ROOT,
@@ -160,7 +149,6 @@ def main():
                 "-d",
                 "--name",
                 controller,
-                *coverage_flags,
                 "--network",
                 network,
                 "--add-host",

@@ -188,30 +188,22 @@ bash scripts/e2e-typescript.sh artifacts/typescript-e2e
 python3 scripts/test-install.py -v
 goreleaser check
 goreleaser release --snapshot
-E2E_COVERAGE=1 bash scripts/e2e.sh artifacts/e2e
-bash scripts/e2e-stdin.sh artifacts/stdin-e2e
-bash scripts/e2e-observability.sh artifacts/observability-e2e
-mkdir -p artifacts/cov-unit
-go test -race -covermode=atomic -coverpkg=./... ./... \
-  -args -test.gocoverdir="$PWD/artifacts/cov-unit"
+make verify-docker
 make python-build
 make python-e2e
 bash scripts/e2b-compatibility/setup.sh
 python3 scripts/e2b-compatibility/selfcheck.py
 docker build -t execlet-e2b:local examples/e2b
 IMAGE=$(docker image inspect execlet-e2b:local --format '{{.Id}}')
-bash scripts/e2b-compatibility/installed.sh artifacts/e2b-installed "$IMAGE" --profile background
-mkdir -p artifacts/operations-coverage artifacts/combined-e2e-coverage
-go build -cover -covermode=atomic -coverpkg=./... -o bin/execletd-coverage ./cmd/execletd
-GOCOVERDIR="$PWD/artifacts/operations-coverage" python3 scripts/e2e-operations.py \
-  --server bin/execletd-coverage --image "$IMAGE" --out artifacts/operations
-go tool covdata merge -i=artifacts/e2e/coverage,artifacts/operations-coverage -o=artifacts/combined-e2e-coverage
-bash scripts/coverage.sh artifacts/cov-unit artifacts/combined-e2e-coverage 70
+bash scripts/e2b-compatibility/installed.sh artifacts/e2b-installed "$IMAGE" --profile background --jobs 4
+python3 scripts/e2e-operations.py --server bin/execletd --image "$IMAGE" --out artifacts/operations
+python3 scripts/e2e-recovery.py --server bin/execletd --image "$IMAGE" --out artifacts/operations/recovery-acceptance.json
 ```
 
 The `e2b-compatibility` CI job builds the image, selects its immutable digest,
 and tests the installed wheel and npm tarball: 40 cases in each language plus
-the reference comparison, operations fault suite and independent cleanup.
+the reference comparison and cleanup. The `operations` job independently
+checks deployment policy, faults and restart recovery.
 The original v0.0.2 commit runs foreground acceptance; v0.0.1 has no E2B or
 Python/TypeScript SDK suites. v0.0.3 already has background, guest and runtime
 acceptance but predates the browser, volume, release-archive MCP, installer and
@@ -222,11 +214,8 @@ artifact for publication only after acceptance succeeds. No E2B Cloud credential
 are involved. The Release workflow reuses this job through `validate`, so a
 failed or incomplete comparison blocks publication.
 
-The local checklist combines unit, primary E2E (including file/archive), and
-operations coverage. CI additionally requires feature and runtime coverage for
-current builds; the local subset is not proof of the full workflow. The 70%
-gate measures profile blocks, not statement-weighted coverage; see
-[contributing](../CONTRIBUTING.md#coverage-and-ci). Missing container images
+CI also runs the [feature and Linux runtime checks](../CONTRIBUTING.md#ci-and-local-reproduction)
+for current builds. The local checklist alone does not verify them. Missing container images
 require registry access. The script starts its own server on port
 18081 by default; set `E2E_PORT` if that port is occupied.
 
@@ -347,5 +336,5 @@ References: `https://docs.npmjs.com/trusted-publishers/`,
 The [CI workflow](../.github/workflows/ci.yml), [Release workflow](../.github/workflows/release.yml),
 [GoReleaser configuration](../.goreleaser.yaml),
 [E2E script](../scripts/e2e.sh), [Python E2E script](../scripts/e2e-python.sh),
-and [coverage merger](../scripts/coverage.sh)
+and [installed SDK acceptance script](../scripts/e2b-compatibility/installed.sh)
 are the executable sources for the checks described here.

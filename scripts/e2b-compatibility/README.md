@@ -45,8 +45,8 @@ CI runs this installed-package gate as `e2b-compatibility` on pushes and pull
 requests, and the reusable CI also gates Release publication. It builds the
 local image from `examples/e2b`, pins the resulting digest, runs `selfcheck.py`,
 and requires the full 80-row background comparison plus a zero-container check.
-It also runs the deployment policy/recovery/fault suite and retains the tested
-distributions for the separate, opt-in SDK publication workflow. Failed
+CI retains the tested distributions for the opt-in SDK publication workflow.
+The `operations` job checks deployment policy, recovery and faults in parallel. Failed
 runs still upload evidence and package files, excluding the virtualenv and
 consumer dependency tree. The suite may be absent only for an explicitly
 selected historical `v0.0.1` commit, not for current or new release revisions.
@@ -106,7 +106,11 @@ PYTHON=python3.15 bash scripts/e2b-compatibility/installed.sh artifacts/e2b-bg "
   --profile background
 ```
 
-Local runs share three case slots across the selected languages. Pass `--jobs 1` for serial execution or `--jobs 4` for four slots. Each case has its own Docker owner label, daemon and artifact directory. The report lists rows in selection order and is updated as each case finishes. Cloud runs use one slot.
+Local runs default to three slots across both languages. CI uses `--jobs 4`.
+Parallel runs start cases with larger time budgets first. Each case has its own
+Docker owner label, daemon and artifact directory. The report keeps selection
+order and updates as each case finishes. Use `--jobs 1` to run serially in
+selection order. Cloud runs require one slot.
 
 This runs **40 cases × 2 languages**: the original 19, with A05/A12/A14/A16/W03
 expectations overlaid, plus B01–B20 and W04. The default remains the original

@@ -40,23 +40,15 @@ export SANDBOX_DOMAIN="http://127.0.0.1:$PORT" SANDBOX_API_KEY="file-e2e-$OWNER"
 export PYTHONPATH="$ROOT/sandbox-python/src${PYTHONPATH:+:$PYTHONPATH}"
 docker info >"$OUT/docker-info.txt" 2>&1
 "${PYTHON:-python3}" scripts/file-e2e/prepare_image.py "$OUT"
-BUILD_FLAGS=(-buildvcs=true)
-if [ "${E2E_COVERAGE:-0}" = "1" ]; then
-  COVER_DIR=${FILES_COVER_DIR:-$OUT/coverage}
-  mkdir -p "$COVER_DIR"
-  GOCOVERDIR=$(cd "$COVER_DIR" && pwd)
-  export GOCOVERDIR
-  BUILD_FLAGS+=(-cover -covermode=atomic -coverpkg=./...)
-fi
 {
   if [ -n "$BIN" ]; then
     cp "$BIN/execletd" "$BIN/execletctl" "$OUT/"
   else
-    go build "${BUILD_FLAGS[@]}" -o "$OUT/execletd" ./cmd/execletd &&
-      go build "${BUILD_FLAGS[@]}" -o "$OUT/execletctl" ./cmd/execletctl
+    go build -buildvcs=true -o "$OUT/execletd" ./cmd/execletd &&
+      go build -buildvcs=true -o "$OUT/execletctl" ./cmd/execletctl
   fi &&
-    go build "${BUILD_FLAGS[@]}" -o "$OUT/go-files" ./scripts/file-e2e &&
-    go build "${BUILD_FLAGS[@]}" -o "$OUT/memory-files" ./scripts/file-e2e/memory
+    go build -buildvcs=true -o "$OUT/go-files" ./scripts/file-e2e &&
+    go build -buildvcs=true -o "$OUT/memory-files" ./scripts/file-e2e/memory
 } >"$OUT/build.log" 2>&1 || {
   cat "$OUT/build.log" >&2; exit 1
 }

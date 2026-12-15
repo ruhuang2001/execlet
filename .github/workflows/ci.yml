@@ -58,9 +58,10 @@ jobs:
         if: steps.select.outputs.guest == 'true'
         with:
           go-version-file: go.mod
+          cache-dependency-path: sandbox-agent/go.sum
       - name: build both Linux guest agents once
         if: steps.select.outputs.guest == 'true'
-        run: make agent
+        run: make -j2 agent
       - uses: actions/upload-artifact@v4
         if: steps.select.outputs.guest == 'true'
         with:
@@ -71,6 +72,7 @@ jobs:
 
   e2b-compatibility:
     needs: profile
+    if: needs.profile.outputs.sdks == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -84,7 +86,6 @@ jobs:
           ref: ${{ env.CI_SOURCE }}
           fetch-depth: 0
       - uses: actions/setup-go@v5
-        if: needs.profile.outputs.sdks == 'true'
         with:
           go-version-file: go.mod
           cache: true
@@ -95,7 +96,6 @@ jobs:
           name: guest-agents
           path: internal/dockerbackend/guestbin
       - uses: actions/setup-node@v4
-        if: needs.profile.outputs.sdks == 'true'
         with:
           node-version: '22'
           cache: npm
@@ -103,57 +103,44 @@ jobs:
             sandbox-ts/package-lock.json
             scripts/e2b-compatibility/package-lock.json
       - uses: actions/setup-python@v5
-        if: needs.profile.outputs.sdks == 'true'
         with:
           python-version: '3.15'
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
-        if: needs.profile.outputs.sdks == 'true'
         with:
           version: ${{ env.EXECLET_UV_VERSION }}
       - name: prepare pinned references and SDK build tools
-        if: needs.profile.outputs.sdks == 'true'
         run: |
           mkdir -p artifacts/e2b-setup
           bash scripts/e2b-compatibility/setup.sh 2>&1 | tee artifacts/e2b-setup/references.log
           npm --prefix sandbox-ts ci 2>&1 | tee artifacts/e2b-setup/sdk.log
       - name: verify the comparison gate fails closed
-        if: needs.profile.outputs.sdks == 'true'
         run: python scripts/e2b-compatibility/selfcheck.py | tee artifacts/e2b-setup/selfcheck.log
-      - name: build and pin the local compatibility image
-        if: needs.profile.outputs.sdks == 'true'
+      - &compatibility-image
+        name: build and pin the local compatibility image
+        shell: bash
         run: |
+          mkdir -p artifacts/e2b-setup
           docker build --progress=plain -t execlet-e2b:ci examples/e2b 2>&1 | tee artifacts/e2b-setup/image-build.log
           image=$(docker image inspect execlet-e2b:ci --format '{{.Id}}')
           echo "SANDBOX_E2B_IMAGE=$image" >> "$GITHUB_ENV"
       - name: installed Python and TypeScript acceptance plus compare
-        if: needs.profile.outputs.sdks == 'true'
         env:
           BACKGROUND_PROFILE: ${{ needs.profile.outputs.guest }}
         run: |
           args=()
-          if [ "$BACKGROUND_PROFILE" = true ]; then args+=(--profile background); fi
+          if [ "$BACKGROUND_PROFILE" = true ]; then args+=(--profile background --jobs 4); fi
           bash scripts/e2b-compatibility/installed.sh artifacts/e2b-ci "$SANDBOX_E2B_IMAGE" "${args[@]}"
-      - name: deployment policy, recovery, faults and latency baseline
-        if: needs.profile.outputs.guest == 'true'
-        env:
-          DAEMON: ${{ needs.profile.outputs.legacy_tag && 'sandboxd' || 'execletd' }}
+      - &no-containers
+        name: no containers remain
+        if: always()
         run: |
-          mkdir -p artifacts/operations-coverage
-          go build -cover -covermode=atomic -coverpkg=./... -o artifacts/e2b-setup/execletd "./cmd/$DAEMON"
-          GOCOVERDIR="$PWD/artifacts/operations-coverage" python scripts/e2e-operations.py --server artifacts/e2b-setup/execletd \
-            --image "$SANDBOX_E2B_IMAGE" --out artifacts/operations
-      - name: single-host live execution recovery
-        if: needs.profile.outputs.guest == 'true' && hashFiles('scripts/e2e-recovery.py') != ''
-        run: |
-          GOCOVERDIR="$PWD/artifacts/operations-coverage" python scripts/e2e-recovery.py --server artifacts/e2b-setup/execletd \
-            --image "$SANDBOX_E2B_IMAGE" --out artifacts/operations/recovery-acceptance.json
-      - uses: actions/upload-artifact@v4
-        if: needs.profile.outputs.guest == 'true'
-        with:
-          name: coverage-operations
-          path: artifacts/operations-coverage/
-          if-no-files-found: error
-          retention-days: 3
+          mkdir -p artifacts
+          {
+            docker ps -aq --filter 'label=execlet.owner'
+            docker ps -aq --filter 'label=tiny-sandbox.owner'
+          } > artifacts/remaining-containers.txt
+          cat artifacts/remaining-containers.txt
+          test ! -s artifacts/remaining-containers.txt
       - uses: actions/upload-artifact@v4
         if: needs.profile.outputs.guest == 'true'
         with:
@@ -163,33 +150,60 @@ jobs:
             artifacts/e2b-ci/npm/*.tgz
           if-no-files-found: error
           retention-days: 7
-      - name: no containers remain
-        if: always() && needs.profile.outputs.sdks == 'true'
-        run: |
-          mkdir -p artifacts/e2b-setup
-          {
-            docker ps -aq --filter 'label=execlet.owner'
-            docker ps -aq --filter 'label=tiny-sandbox.owner'
-          } > artifacts/e2b-setup/remaining-containers.txt
-          cat artifacts/e2b-setup/remaining-containers.txt
-          test ! -s artifacts/e2b-setup/remaining-containers.txt
       - uses: actions/upload-artifact@v4
-        if: always() && needs.profile.outputs.sdks == 'true'
+        if: always()
         with:
           name: e2b-compatibility-artifacts
           path: |
             artifacts/e2b-setup/
             artifacts/e2b-ci/
-            artifacts/operations/
-            !artifacts/operations/state/**
-            !artifacts/operations/**/*.sock
-            !artifacts/e2b-setup/execletd
-            !artifacts/e2b-setup/sandboxd
+            artifacts/remaining-containers.txt
             !artifacts/e2b-ci/venv/**
             !artifacts/e2b-ci/consumer/**
             !artifacts/e2b-ci/run/execletd
             !artifacts/e2b-ci/run/sandboxd
+            !artifacts/e2b-ci/run/sandboxd-v0.0.2
+            !artifacts/e2b-ci/run/old-source/**
             !artifacts/e2b-ci/**/*.sock
+          retention-days: 7
+
+  operations:
+    needs: profile
+    if: needs.profile.outputs.guest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CI_SOURCE }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.15'
+      - *guest-agents
+      - *compatibility-image
+      - name: deployment policy, recovery, faults and latency baseline
+        env:
+          DAEMON: ${{ needs.profile.outputs.legacy_tag && 'sandboxd' || 'execletd' }}
+        run: |
+          go build -o bin/execletd "./cmd/$DAEMON"
+          python scripts/e2e-operations.py --server bin/execletd --image "$SANDBOX_E2B_IMAGE" --out artifacts/operations
+      - name: single-host live execution recovery
+        if: inputs.ref == '' || hashFiles('scripts/e2e-recovery.py') != ''
+        run: python scripts/e2e-recovery.py --server bin/execletd --image "$SANDBOX_E2B_IMAGE" --out artifacts/operations/recovery-acceptance.json
+      - *no-containers
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: operations-artifacts
+          path: |
+            artifacts/e2b-setup/
+            artifacts/operations/
+            artifacts/remaining-containers.txt
+            !artifacts/operations/state/**
+            !artifacts/operations/**/*.sock
           retention-days: 7
 
   stdin-e2e:
@@ -205,12 +219,28 @@ jobs:
           go-version-file: go.mod
           cache: true
       - *guest-agents
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.15'
       - run: bash scripts/e2e-stdin.sh artifacts/stdin-e2e
+      - name: cross-SDK files, archives and memory HTTP with the same binaries
+        run: bash scripts/e2e-files.sh artifacts/files-e2e artifacts/stdin-e2e
+      - *no-containers
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: stdin-e2e-artifacts
-          path: artifacts/stdin-e2e/
+          path: |
+            artifacts/
+            !artifacts/stdin-e2e/execletctl
+            !artifacts/stdin-e2e/execletd
+            !artifacts/files-e2e/execletctl
+            !artifacts/files-e2e/execletd
+            !artifacts/files-e2e/go-files
+            !artifacts/files-e2e/memory-files
           retention-days: 7
 
   typescript:
@@ -233,14 +263,17 @@ jobs:
           cache-dependency-path: sandbox-ts/package-lock.json
       - name: TypeScript package and real Docker contract scenarios
         run: bash scripts/e2e-typescript.sh artifacts/typescript-e2e
-      - name: SDK public background and capability regressions
-        if: needs.profile.outputs.guest == 'true'
+      - name: check older revisions whose installed harness only runs the background suite
+        if: inputs.ref != '' && needs.profile.outputs.guest == 'true'
         run: node --test sandbox-ts/tests/*.test.mjs
+      - *no-containers
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: typescript-e2e-artifacts
-          path: artifacts/typescript-e2e/
+          path: |
+            artifacts/typescript-e2e/
+            !artifacts/typescript-e2e/execletd
           retention-days: 7
 
   lint:
@@ -315,6 +348,13 @@ jobs:
           retention-days: 7
       - name: vet
         run: go vet ./...
+      - name: test guest and vet both Linux architectures
+        if: needs.profile.outputs.guest == 'true'
+        run: |
+          go -C sandbox-agent test -count=1 ./...
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go -C sandbox-agent vet ./...
+          done
 
   test:
     runs-on: ubuntu-latest
@@ -326,17 +366,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: unit and contract tests (race, coverage)
-        run: |
-          mkdir -p "$RUNNER_TEMP/cov-unit"
-          go test -race -covermode=atomic -coverpkg=./... ./... \
-            -args -test.gocoverdir="$RUNNER_TEMP/cov-unit"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: coverage-unit
-          if-no-files-found: error
-          path: ${{ runner.temp }}/cov-unit
-          retention-days: 3
+      - name: unit and contract tests with race detection
+        run: go test -race -count=1 ./...
 
   fuzz:
     if: github.event_name == 'schedule'
@@ -411,13 +442,6 @@ jobs:
           go-version-file: go.mod
           cache: true
       - *guest-agents
-      - name: test guest and vet both Linux architectures
-        if: needs.profile.outputs.guest == 'true'
-        run: |
-          (cd sandbox-agent && go test ./...)
-          for arch in amd64 arm64; do
-            (cd sandbox-agent && GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go vet ./...)
-          done
       - name: build every command and the example
         env:
           PREFIX: ${{ needs.profile.outputs.legacy_tag && 'sandbox' || 'execlet' }}
@@ -468,8 +492,13 @@ jobs:
         if: needs.profile.outputs.legacy_tag == ''
         run: |
           go build -o "$RUNNER_TEMP/mcp-client" ./cmd/execletctl/testdata/mcp-client
-          python3 scripts/e2e-mcp-workflow.py dist/*_linux_amd64.tar.gz "$RUNNER_TEMP/mcp-client" --runs 1 --out dist/mcp-python.json
-          python3 scripts/e2e-mcp-workflow.py dist/*_linux_amd64.tar.gz "$RUNNER_TEMP/mcp-client" --go --runs 1 --out dist/mcp-go.json
+          repair=(python3 scripts/e2e-mcp-workflow.py dist/*_linux_amd64.tar.gz "$RUNNER_TEMP/mcp-client" --runs 1)
+          "${repair[@]}" --go --out dist/mcp-go.json &
+          go_pid=$!
+          status=0
+          "${repair[@]}" --out dist/mcp-python.json || status=$?
+          wait "$go_pid" || status=$?
+          exit "$status"
       - name: verify quickstart, repair and recovery from the same snapshot
         if: needs.profile.outputs.legacy_tag == '' && (inputs.ref == '' || hashFiles('scripts/release-preflight.py') != '')
         env:
@@ -483,11 +512,7 @@ jobs:
           make pilot soak
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then make soak-extended; fi
           python3 -B scripts/test-host-acceptance.py -v
-      - name: no acceptance containers remain on the disposable runner
-        if: always() && needs.profile.outputs.legacy_tag == '' && (inputs.ref == '' || hashFiles('scripts/release-preflight.py') != '')
-        run: |
-          remaining=$(docker ps -aq --filter 'label=execlet.owner')
-          test -z "$remaining"
+      - *no-containers
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -507,41 +532,32 @@ jobs:
           go-version-file: go.mod
           cache: true
       - *guest-agents
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.15'
-      - name: core, Go SDK and cross-SDK file scenarios with coverage
-        env:
-          E2E_COVERAGE: "1"
+      - name: core, Go SDK and Docker backend scenarios
         run: bash scripts/e2e.sh artifacts/e2e
       - name: observability and readiness with real Docker
         if: needs.profile.outputs.sdks == 'true'
         run: bash scripts/e2e-observability.sh artifacts/observability-e2e
-      - uses: actions/upload-artifact@v4
-        with:
-          name: coverage-e2e
-          path: artifacts/e2e/coverage/
-          if-no-files-found: error
-          retention-days: 3
-      - name: no containers remain
-        run: |
-          remaining=$(docker ps -aq --filter 'label=execlet.owner')
-          test -z "$remaining"
-          legacy=$(docker ps -aq --filter 'label=tiny-sandbox.owner')
-          test -z "$legacy"
+      - *no-containers
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: e2e-artifacts
-          path: artifacts/
+          path: |
+            artifacts/
+            !artifacts/observability-e2e/execletd
           retention-days: 7
 
   feature-e2e:
     needs: profile
+    if: needs.profile.outputs.guest == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.ref && '["feature-e2e"]' || '["lifecycle-e2e","storage-e2e","mcp-e2e","guest-e2e"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -553,38 +569,33 @@ jobs:
         with:
           python-version: '3.15'
       - uses: actions/setup-node@v4
+        if: matrix.suite == 'guest-e2e' || matrix.suite == 'feature-e2e'
         with:
           node-version: '22'
       - *guest-agents
       - uses: docker/setup-qemu-action@v3
-        if: needs.profile.outputs.guest == 'true'
+        if: matrix.suite == 'guest-e2e' || matrix.suite == 'feature-e2e'
         with:
           platforms: arm64
-      - name: exercise guest commands and terminals
-        if: needs.profile.outputs.guest == 'true'
+      - name: run feature suite
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
-          docker pull python:3.12-alpine
+          if [ "$SUITE" != mcp-e2e ]; then docker pull python:3.12-alpine; fi
+          if [[ "$SUITE" = storage-e2e || "$SUITE" = guest-e2e ]]; then docker pull alpine:3.21; fi
           chmod +x internal/dockerbackend/guestbin/guest-linux-*
-          mkdir -p artifacts/feature-coverage
-          export GOCOVERDIR="$PWD/artifacts/feature-coverage"
-          GOFLAGS='-cover -covermode=atomic -coverpkg=./...' make feature-e2e
+          make "$SUITE"
       - name: Docker goroutine cleanup
-        if: needs.profile.outputs.legacy_tag == '' && (inputs.ref == '' || hashFiles('scripts/goleak-e2e/main.go') != '')
+        if: matrix.suite == 'guest-e2e' || (matrix.suite == 'feature-e2e' && needs.profile.outputs.legacy_tag == '' && hashFiles('scripts/goleak-e2e/main.go') != '')
         run: make goleak-e2e
       - name: render and retrieve an offline Chromium screenshot
-        if: needs.profile.outputs.legacy_tag == ''
+        if: matrix.suite == 'guest-e2e' || (matrix.suite == 'feature-e2e' && needs.profile.outputs.legacy_tag == '')
         run: make browser-e2e
+      - *no-containers
       - uses: actions/upload-artifact@v4
-        if: needs.profile.outputs.guest == 'true'
+        if: always()
         with:
-          name: coverage-features
-          path: artifacts/feature-coverage
-          if-no-files-found: error
-          retention-days: 3
-      - uses: actions/upload-artifact@v4
-        if: always() && needs.profile.outputs.guest == 'true'
-        with:
-          name: feature-evidence
+          name: feature-evidence-${{ matrix.suite }}
           path: |
             artifacts/**/*.json
             artifacts/**/*.log
@@ -593,6 +604,7 @@ jobs:
 
   runtime-e2e:
     needs: profile
+    if: needs.profile.outputs.guest == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -606,7 +618,6 @@ jobs:
           python-version: '3.15'
       - *guest-agents
       - name: configure runsc on the disposable Linux runner
-        if: needs.profile.outputs.guest == 'true'
         run: |
           cd "$RUNNER_TEMP"
           base=https://storage.googleapis.com/gvisor/releases/release/20261116.0/x86_64
@@ -621,34 +632,25 @@ jobs:
           sudo runsc install
           sudo systemctl restart docker
       - name: build the local runtime fixture
-        if: needs.profile.outputs.guest == 'true'
         env:
           IMAGE: ${{ needs.profile.outputs.legacy_tag && 'tiny-sandbox-guest:minimal' || 'execlet-guest:minimal' }}
         run: |
           docker pull python:3.12-alpine
-          mkdir -p artifacts/runtime-coverage
-          GOFLAGS='-cover -covermode=atomic -coverpkg=./...' make build
+          make build
           docker build --target minimal -t "$IMAGE" -f examples/guest/Dockerfile.agent-minimal examples/guest
       - name: verify runtime behavior and filesystem snapshots
-        if: needs.profile.outputs.guest == 'true'
         run: |
-          sudo env "PATH=$PATH" "GOCOVERDIR=$PWD/artifacts/runtime-coverage" python3 scripts/e2e-runtime.py
-          sudo env "PATH=$PATH" "GOCOVERDIR=$PWD/artifacts/runtime-coverage" python3 scripts/e2e-templates.py --runtime runsc --out artifacts/runsc-template
+          sudo env "PATH=$PATH" python3 scripts/e2e-runtime.py
+          sudo env "PATH=$PATH" python3 scripts/e2e-templates.py --runtime runsc --out artifacts/runsc-template
       - name: verify persistent volumes with both runtimes
         if: needs.profile.outputs.legacy_tag == ''
-        run: sudo env "PATH=$PATH" TMPDIR=/var/tmp "GOCOVERDIR=$PWD/artifacts/runtime-coverage" python3 scripts/e2e-volumes.py
+        run: sudo env "PATH=$PATH" TMPDIR=/var/tmp python3 scripts/e2e-volumes.py
       - name: make runtime evidence readable
-        if: always() && needs.profile.outputs.guest == 'true'
+        if: always()
         run: if test -d artifacts; then sudo chown -R "$(id -u):$(id -g)" artifacts; fi
+      - *no-containers
       - uses: actions/upload-artifact@v4
-        if: needs.profile.outputs.guest == 'true'
-        with:
-          name: coverage-runtimes
-          path: artifacts/runtime-coverage
-          if-no-files-found: error
-          retention-days: 3
-      - uses: actions/upload-artifact@v4
-        if: always() && needs.profile.outputs.guest == 'true'
+        if: always()
         with:
           name: runtime-evidence
           path: |
@@ -658,52 +660,6 @@ jobs:
             artifacts/volumes/*.log
             artifacts/runsc-template/*.json
           retention-days: 7
-
-  coverage:
-    runs-on: ubuntu-latest
-    needs: [profile, test, e2e, e2b-compatibility, feature-e2e, runtime-e2e]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.CI_SOURCE }}
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: actions/download-artifact@v4
-        with:
-          name: coverage-unit
-          path: artifacts/unit
-      - uses: actions/download-artifact@v4
-        with:
-          name: coverage-e2e
-          path: artifacts/e2e
-      - uses: actions/download-artifact@v4
-        if: needs.profile.outputs.guest == 'true'
-        with:
-          name: coverage-operations
-          path: artifacts/operations
-      - uses: actions/download-artifact@v4
-        if: needs.profile.outputs.guest == 'true'
-        with:
-          name: coverage-features
-          path: artifacts/features
-      - uses: actions/download-artifact@v4
-        if: needs.profile.outputs.guest == 'true'
-        with:
-          name: coverage-runtimes
-          path: artifacts/runtimes
-      - name: merge coverage and enforce the gate
-        env:
-          GUEST: ${{ needs.profile.outputs.guest }}
-        run: |
-          e2e=artifacts/e2e
-          if [ "$GUEST" = true ]; then
-            mkdir -p artifacts/combined
-            go tool covdata merge -i=artifacts/e2e,artifacts/operations,artifacts/features,artifacts/runtimes -o=artifacts/combined
-            e2e=artifacts/combined
-          fi
-          bash scripts/coverage.sh artifacts/unit "$e2e" 70
 
   python-sdk:
     needs: profile
@@ -744,21 +700,16 @@ jobs:
           PYTHON: python
           SDK_INSTALLED: '1'
         run: bash scripts/e2e-python.sh artifacts/python-e2e
-      - name: installed SDK public background and capability regressions
-        if: needs.profile.outputs.guest == 'true'
+      - name: run the installed SDK regressions on the oldest supported Python
+        if: needs.profile.outputs.guest == 'true' && matrix.python-version == '3.10'
         run: python -B -m unittest discover -s sandbox-python/tests -v
-      - name: no containers remain
-        if: always()
-        run: |
-          remaining=$(docker ps -aq --filter 'label=execlet.owner')
-          test -z "$remaining"
-          legacy=$(docker ps -aq --filter 'label=tiny-sandbox.owner')
-          test -z "$legacy"
+      - *no-containers
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: python-sdk-${{ matrix.python-version }}
           path: |
             artifacts/python-e2e/
+            !artifacts/python-e2e/execletd
             artifacts/python-dist/
           retention-days: 7

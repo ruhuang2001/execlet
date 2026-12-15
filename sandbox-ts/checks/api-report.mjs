@@ -49,7 +49,10 @@ for (const [key, signatures] of before.surface) {
   }
 }
 for (const [key, name] of after.required) {
-  if (before.interfaces.has(name) && !before.required.has(key)) problems.push('Added required interface member ' + key);
+  if (!before.interfaces.has(name)) continue;
+  for (const signature of after.surface.get(key)) {
+    if (!before.surface.get(key)?.has(signature)) problems.push('Added required interface signature ' + key + '\n  ' + signature);
+  }
 }
 if (problems.length) {
   console.error(problems.join('\n'));

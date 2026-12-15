@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+root=$1
+label=$2
+count=$3
+pattern=$4
+duration=$5
+reference=${6:-}
+if [[ ! "$label" =~ ^[a-zA-Z0-9._-]+$ || ! "$count" =~ ^[1-9][0-9]*$ ]]; then
+  echo "expected a simple label and a positive repetition count" >&2
+  exit 2
+fi
+if [[ " $(go env GOFLAGS) " == *" -race "* ]]; then
+  echo "benchmarks require a non-race Go build" >&2
+  exit 2
+fi
+mkdir -p "$root/bench"
+out=$(cd "$root/bench" && pwd)
+source_dir=$repo
+revision=$(git -C "$repo" rev-parse HEAD)
+harness=(internal/daemon/output_bench_test.go internal/daemon/event_journal_bench_test.go cmd/execletctl/mcp_sync_bench_test.go)
+if [ -n "$reference" ]; then
+  revision=$(git -C "$repo" rev-parse --verify --end-of-options "$reference^{commit}")
+  source_dir=$(mktemp -d)
+  trap 'rm -rf "$source_dir"' EXIT
+  git -C "$repo" archive "$revision" | tar -x -C "$source_dir"
+  for path in "${harness[@]}"; do
+    cp "$repo/$path" "$source_dir/$path"
+  done
+fi
+cd "$source_dir"
+{
+  printf 'label=%s\ncommit=%s\ndate_utc=%s\n' "$label" "$revision" "$(date -u +%FT%TZ)"
+  printf 'harness_sha256=%s\n' "$(cat "${harness[@]}" | shasum -a 256 | awk '{print $1}')"
+  printf 'source_sha256=%s\n' "$(find cmd internal -type f -name '*.go' -print | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')"
+  printf 'go_version=%s\ngomaxprocs=%s\n' "$(go version)" "${GOMAXPROCS:-auto}"
+  printf 'go_flags=%s\n' "$(go env GOFLAGS)"
+  printf 'benchmark_pattern=%s\ncount=%s\nbenchtime=%s\n' "$pattern" "$count" "$duration"
+  printf 'persistence_mode=Journal: fsync per change, atomic replacement and directory sync; other benchmarks: no Journal\n'
+  printf 'host=%s\n' "$(uname -srm)"
+  if [ "$(uname -s)" = Darwin ]; then
+    printf 'cpu=%s\n' "$(sysctl -n machdep.cpu.brand_string)"
+    device=$(df -P "${TMPDIR:-/tmp}" | awk 'NR == 2 {print $1}')
+    mount | awk -v device="$device" '$1 == device {split($0, fields, "[(,]"); print "temporary_filesystem=" fields[2]}'
+  else
+    printf 'cpu=%s\n' "$(grep -m 1 -E 'model name|Hardware' /proc/cpuinfo || uname -m)"
+    stat -f -c 'temporary_filesystem=%T' "${TMPDIR:-/tmp}"
+  fi
+  df -h "${TMPDIR:-/tmp}"
+} >"$out/$label.meta.txt"
+
+go test -p 1 -timeout 1h ./internal/daemon ./cmd/execletctl -run '^$' \
+  -bench "$pattern" -benchmem -benchtime="$duration" -count="$count" |
+  tee "$out/$label.txt"
+grep -q '^Benchmark' "$out/$label.txt" || {
+  echo "no benchmarks selected" >&2; exit 1
+}
+awk '/^Benchmark/ {sub(/^.*-/, "", $1); print "effective_gomaxprocs=" $1; exit}' "$out/$label.txt" >>"$out/$label.meta.txt"

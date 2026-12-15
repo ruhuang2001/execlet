@@ -241,9 +241,10 @@ execution ID, idempotency key, original deadline and retained output. The
 guest holds the exit status until the daemon durably records it. Recovery
 does not issue another start. A transient Docker transport failure can
 prevent startup until connectivity returns. An unverified job, an expired
-sandbox, a filtered network, a paused busy container, or an active interactive
-terminal causes conservative retirement of the affected sandbox. Graceful
-shutdown still terminates active work. Process checkpoints and transfer to a
+kill-policy sandbox, a filtered network, a paused busy container or an active
+interactive terminal causes conservative retirement of the affected sandbox.
+Recovery can pause an eligible idle sandbox whose pause deadline passed
+during downtime. Graceful shutdown still terminates active work. Process checkpoints and transfer to a
 second host have a separate [design](checkpoint-and-failover.md).
 
 For an eligible native execution the guest tracks the whole Linux session:
@@ -284,10 +285,27 @@ containers; incomplete removal now prevents startup.
 `GET /metrics` uses the same bearer authentication as `/v1`. Prometheus text
 includes HTTP route/status latency, create outcomes (including resource
 refusals), execution-start and first-output latency, cleanup failures/pending
-removals, live records and reserved resources. Labels are bounded templates,
-not IDs, images, command text, environment or credentials. Counters reset on
-restart. HTTP cancellation/kill routes are observable; these are not a separate
-per-process signal-confirmation trace.
+removals, live records, active event streams, retained output bytes, and reserved
+resources. Counters reset on restart. All histograms use seconds. Their
+labels are fixed operations, route templates or status codes. Individual
+sandbox IDs, execution IDs and paths stay out of the labels.
+
+| Metric | Observation |
+| --- | --- |
+| `execlet_journal_lock_wait_seconds` | Each metadata write, event append, explicit checkpoint or removal waits for its file lock and checks shared journal health. |
+| `execlet_journal_sync_seconds` | Each file or directory `Sync` call, including failed calls. The operation distinguishes append, replacement write and directory sync. |
+| `execlet_journal_checkpoints_total` | Successful live-log compactions during append, excluding initial checkpoints. |
+| `execlet_reap_seconds` | Each timeout scan, including any backend calls it triggers synchronously. |
+| `execlet_reaper_pass_seconds` | One full background pass, including eviction, dispatch of retry work and history pruning. |
+| `execlet_reaper_schedule_delay_seconds` | The delay from the delivered tick's scheduled time to the start of that pass. A ticker can coalesce missed ticks. |
+| `execlet_active_streams` | Reserved execution and terminal SSE slots, incremented on admission and decremented once on close. |
+| `execlet_retained_output_bytes` | Current retained stdout and stderr payload bytes, including recovered records. Append, truncation, history eviction and purge update this gauge. |
+
+Journal timings start when the daemon attaches its state directory. Each
+operation is counted. Concurrent files can sync in parallel, so the sum of
+observations can exceed the elapsed time. A scrape copies bounded counters
+without acquiring execution or event-log locks. For a repeatable workload
+and guidance on interpreting the results, see [performance checks](testing/performance.md).
 
 Run the reproducible Docker/HTTP policy, failure and recovery suite with a
 compatible image already installed, using a fresh short output path:

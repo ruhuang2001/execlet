@@ -10,10 +10,6 @@ func TestEveryRouteHasAHandler(t *testing.T) {
 		key := routeKey(route.Method, route.Path)
 		if route.handle == nil {
 			t.Errorf("%s has no handler", key)
-			continue
-		}
-		if route.handle == nil {
-			t.Errorf("%s bound to a nil handler", key)
 		}
 	}
 }

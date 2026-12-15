@@ -123,6 +123,32 @@ The Python SDK retains extra fields in `extra` and represents missing additive
 resource fields as `None`, rather than pretending a server applied a default.
 Its execution conveniences surface unknown termination reasons as errors.
 
+### Compatibility notes for 0.1.0
+
+The maximum whole-second duration is 9,223,372,036. Larger values overflow a
+Go duration. The daemon already enforced this bound for an execution. Sandbox
+creation, idle limits and lifetime updates now reject larger values with
+`400 invalid_request`. Use zero to disable a timeout. A zero extension leaves
+the current deadline intact. Once a kill deadline has passed, PATCH returns
+`409 invalid_state` even if the background reaper has yet to run. See the
+[lifetime contract](api.md#lifetime-timeout) for pause behavior.
+
+The volume API adds `volume_in_use`, `volume_read_only` and
+`volume_quota_exceeded` to the error codes. Preserve unknown string values
+when updating generated clients. The Go SDK's `Sandbox` now contains a
+`Mounts` slice. Use `Sandbox.ID` for map keys and identity comparisons.
+For full record comparisons include the mounts, for example with
+`reflect.DeepEqual`.
+
+`make api-compatibility` compares against the latest reachable stable tag
+before this revision. The v0.0.3 comparison recognizes the documented module
+and package rename, the three volume codes, the five duration schema bounds
+and the loss of Go comparability. The `7448b9c` development snapshot already
+has the execution bound and the volume API, so only four duration schema
+bounds differ. A future release baseline receives no inherited exemptions.
+Archive the generated reports alongside release validation artifacts and
+document any further migration before updating the comparison.
+
 ## Python distribution
 
 The Python distribution is named `execlet` and imported as `execlet`.

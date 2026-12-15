@@ -228,6 +228,9 @@ jobs:
       - run: bash scripts/e2e-stdin.sh artifacts/stdin-e2e
       - name: cross-SDK files, archives and memory HTTP with the same binaries
         run: bash scripts/e2e-files.sh artifacts/files-e2e artifacts/stdin-e2e
+      - name: Docker backend race tests on a separate host from the concurrency suite
+        if: inputs.ref == '' || hashFiles('scripts/e2e-docker-backend.sh') != ''
+        run: bash scripts/e2e-docker-backend.sh artifacts
       - *no-containers
       - uses: actions/upload-artifact@v4
         if: always()
@@ -535,7 +538,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.15'
-      - name: core, Go SDK and Docker backend scenarios
+      - name: core, concurrency and Go SDK scenarios
         run: bash scripts/e2e.sh artifacts/e2e
       - name: observability and readiness with real Docker
         if: needs.profile.outputs.sdks == 'true'

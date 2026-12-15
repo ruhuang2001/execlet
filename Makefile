@@ -113,6 +113,7 @@ verify-host: static-checks lint vet race build
 
 verify-docker:
 	bash scripts/e2e.sh "$(ARTIFACTS)/e2e"
+	bash scripts/e2e-docker-backend.sh "$(ARTIFACTS)/e2e"
 	bash scripts/e2e-stdin.sh "$(ARTIFACTS)/stdin-e2e"
 	bash scripts/e2e-files.sh "$(ARTIFACTS)/files-e2e" "$(ARTIFACTS)/stdin-e2e"
 	bash scripts/e2e-observability.sh "$(ARTIFACTS)/observability-e2e"

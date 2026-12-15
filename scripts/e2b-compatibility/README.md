@@ -46,8 +46,9 @@ requests, and the reusable CI also gates Release publication. It builds the
 local image from `examples/e2b`, pins the resulting digest, runs `selfcheck.py`,
 and requires the full 80-row background comparison plus a zero-container check.
 CI retains the tested distributions for the opt-in SDK publication workflow.
-The `operations` job checks deployment policy, recovery and faults in parallel. Failed
-runs still upload evidence and package files, excluding the virtualenv and
+With guest support, `operations` runs alongside `e2b-compatibility`. It checks
+deployment policy and faults before running the recovery suite. Failed runs
+still upload evidence and package files, excluding the virtualenv and
 consumer dependency tree. The suite may be absent only for an explicitly
 selected historical `v0.0.1` commit, not for current or new release revisions.
 

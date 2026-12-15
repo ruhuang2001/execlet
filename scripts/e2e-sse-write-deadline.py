@@ -38,10 +38,13 @@ def open_sse(daemon, path, *, offset=None, receive_window=None, expected=200):
     return conn, response
 
 
-def next_terminal_event(conn, response, timeout=10):
-    conn.sock.settimeout(timeout)
+def next_terminal_event(conn, response, deadline):
     fields = {}
-    while line := response.readline():
+    while (remaining := deadline - time.monotonic()) > 0:
+        conn.sock.settimeout(remaining)
+        line = response.readline()
+        if not line:
+            break
         line = line.decode().rstrip("\r\n")
         if line:
             name, separator, value = line.partition(": ")
@@ -54,6 +57,17 @@ def next_terminal_event(conn, response, timeout=10):
         else:
             fields = {}
     return None, b"", False
+
+
+def read_marker(conn, response, marker, timeout=15):
+    deadline = time.monotonic() + timeout
+    received = b""
+    while marker not in received:
+        offset, chunk, truncated = next_terminal_event(conn, response, deadline)
+        assert offset is not None and time.monotonic() < deadline, (marker, received)
+        assert not truncated, "terminal stream encountered a gap"
+        received += chunk
+    return offset, received
 
 
 def wait_execution(daemon, path, timeout=10):
@@ -251,15 +265,10 @@ def main():
                 daemon,
                 "POST",
                 base + "/terminals/" + idle_shell + "/input",
-                b"printf 'LONG_IDLE_OK\\n'\n",
+                b"printf 'LONG_%s\\n' IDLE_OK\n",
                 expected=204,
             )
-            received = b""
-            deadline = time.monotonic() + 12
-            while b"LONG_IDLE_OK" not in received and time.monotonic() < deadline:
-                _, chunk, _ = next_terminal_event(idle_conn, idle_response, timeout=10)
-                received += chunk
-            assert b"LONG_IDLE_OK" in received, received
+            read_marker(idle_conn, idle_response, b"LONG_IDLE_OK", timeout=12)
             idle_response.close()
             idle_conn.close()
             result["idle_stream_remained_open"] = {
@@ -276,31 +285,21 @@ def main():
                     "command": [
                         "sh",
                         "-ec",
-                        "printf FIRST_CURSOR; sleep 1; printf SECOND_CURSOR; sleep 10",
+                        "stty -echo; printf FIRST_CURSOR; read -r gate; printf SECOND_CURSOR; sleep 10",
                     ],
                 },
                 expected=201,
             )["terminal_id"]
             replay_path = base + "/terminals/" + replay_terminal + "/events"
             first_conn, first_response = open_sse(daemon, replay_path)
-            offset = None
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                event_id, chunk, _ = next_terminal_event(first_conn, first_response, timeout=8)
-                if b"FIRST_CURSOR" in chunk:
-                    offset = event_id
-                    break
-            assert offset is not None, "first terminal marker was not delivered"
+            offset, first = read_marker(first_conn, first_response, b"FIRST_CURSOR")
+            assert first == b"FIRST_CURSOR" and offset == len(first), (offset, first)
             first_response.close()
             first_conn.close()
+            request(daemon, "POST", base + "/terminals/" + replay_terminal + "/input", b"go\n", expected=204)
             replay_conn, replay_response = open_sse(daemon, replay_path, offset=offset)
-            replayed = b""
-            deadline = time.monotonic() + 15
-            while b"SECOND_CURSOR" not in replayed and time.monotonic() < deadline:
-                _, chunk, truncated = next_terminal_event(replay_conn, replay_response, timeout=8)
-                assert not truncated, "terminal cursor reconnect encountered a gap"
-                replayed += chunk
-            assert b"SECOND_CURSOR" in replayed and b"FIRST_CURSOR" not in replayed, replayed
+            end, replayed = read_marker(replay_conn, replay_response, b"SECOND_CURSOR")
+            assert replayed == b"SECOND_CURSOR" and end == offset + len(replayed), (end, replayed)
             replay_response.close()
             replay_conn.close()
             result["terminal_cursor_reconnected"] = {

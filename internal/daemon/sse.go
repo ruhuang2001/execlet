@@ -18,6 +18,7 @@ type sseResponseWriter struct {
 	cancel     context.CancelFunc
 	workers    sync.WaitGroup
 	mu         sync.Mutex
+	started    bool
 }
 
 func (h *Handler) newSSEStream(parent context.Context, response http.ResponseWriter) (context.Context, *sseResponseWriter) {
@@ -43,6 +44,9 @@ func (h *Handler) newSSEStream(parent context.Context, response http.ResponseWri
 func (w *sseResponseWriter) close() {
 	w.cancel()
 	w.workers.Wait()
+	if w.started {
+		_ = w.controller.SetWriteDeadline(time.Now().Add(w.timeout))
+	}
 }
 
 func (w *sseResponseWriter) start(ctx context.Context) error {
@@ -87,6 +91,7 @@ func (w *sseResponseWriter) flushBatch(data []byte) error {
 		return deadlineErr
 	}
 	if data == nil {
+		w.started = true
 		w.response.WriteHeader(http.StatusOK)
 	} else {
 		n, err := w.response.Write(data)

@@ -20,7 +20,9 @@ def main():
     global OUT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=OUT)
-    OUT = parser.parse_args().out
+    parser.add_argument("--server", type=Path, default=ROOT / "bin/execletd")
+    args = parser.parse_args()
+    OUT = args.out
     OUT.mkdir(parents=True, exist_ok=True)
     owner = "output-e2e-" + uuid.uuid4().hex
     with socket.socket() as sock:
@@ -42,7 +44,7 @@ def main():
         def start():
             daemon = subprocess.Popen(
                 [
-                    ROOT / "bin/execletd",
+                    args.server.resolve(),
                     "-addr",
                     addr,
                     "-owner",
@@ -146,6 +148,8 @@ def main():
                     and parsed[-1][1] == "event: complete"
                     and parsed[0][1] == "event: truncated"
                 ), ids[:4]
+                assert json.loads(parsed[-1][2][6:]) == snapshot, "complete and GET disagree"
+                assert ids == list(range(ids[0], ids[-1] + 1))
                 for stream in ("stdout", "stderr"):
                     output = "".join(
                         json.loads(b[2][6:])["data"]
@@ -160,6 +164,17 @@ def main():
                         if line.startswith("id: ")] == ids[mid + 1:]
                 return ids
 
+            utf_path, unicode_tail = complete({
+                "command": ["python3", "-c",
+                            "import sys; sys.stdout.write('界🌍' * 200000); sys.stdout.flush(); "
+                            "sys.stderr.write('末尾✓')"],
+                "output_tail": True,
+            })
+            suffix = unicode_tail["stdout"].encode()
+            assert unicode_tail["stderr"] == "末尾✓"
+            assert suffix == ("界🌍" * 200000).encode()[unicode_tail["stdout_offset"]:]
+            assert 0 < len(suffix) <= LIMIT - len("末尾✓".encode())
+            unicode_ids = replay(utf_path, unicode_tail)
             ids = replay(path, tail)
             managed_ids = replay(managed_path, managed)
             stop(daemon)
@@ -167,6 +182,8 @@ def main():
             assert (
                 request("GET", path) == tail
                 and request("GET", managed_path) == managed
+                and request("GET", utf_path) == unicode_tail
+                and replay(utf_path, unicode_tail) == unicode_ids
                 and replay(path, tail) == ids
                 and replay(managed_path, managed) == managed_ids
             )
@@ -187,7 +204,10 @@ def main():
                 for x in request("GET", "/v1/sandboxes")["sandboxes"]
             )
             assert not list(Path(tmp).glob(sb["id"] + "*.json"))
+            assert "execlet_retained_output_bytes 0" in request("GET", "/metrics", raw=True).splitlines()
             report = dict(
+                utf8_tail_offset=unicode_tail["stdout_offset"],
+                complete_matches_get=True,
                 prefix_bytes=len(prefix["stdout"]),
                 tail_bytes=len(tail["stdout"] + tail["stderr"]),
                 stderr=tail["stderr"],

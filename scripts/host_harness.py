@@ -66,10 +66,16 @@ def docker_host():
     return host
 
 
-def read_response(conn, deadline):
+def exchange(conn, method, path, body, headers, deadline):
     if deadline is None:
+        conn.request(method, path, body, headers)
         with conn.getresponse() as response:
             return response.status, response.read()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("request deadline expired")
+    conn.timeout = min(conn.timeout, remaining)
+    conn.connect()
     sock = conn.sock
 
     def interrupt():
@@ -79,17 +85,20 @@ def read_response(conn, deadline):
     timer = threading.Timer(deadline - time.monotonic(), interrupt)
     timer.start()
     try:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("request deadline expired")
+        conn.request(method, path, body, headers)
         with conn.getresponse() as response:
             status, data = response.status, response.read()
     except (OSError, http.client.HTTPException) as exc:
         if time.monotonic() < deadline:
             raise
-        raise TimeoutError("response deadline expired") from exc
+        raise TimeoutError("request deadline expired") from exc
     finally:
         timer.cancel()
         timer.join()
     if time.monotonic() >= deadline:
-        raise TimeoutError("response deadline expired")
+        raise TimeoutError("request deadline expired")
     return status, data
 
 
@@ -197,17 +206,13 @@ class Daemon:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             headers = {"Authorization": "Bearer " + self.api_key} if authenticated else {}
-            conn.request("GET", path, headers=headers)
-            status, data = read_response(conn, deadline)
+            status, data = exchange(conn, "GET", path, None, headers, deadline)
             return status, data.decode()
         finally:
             conn.close()
 
     def gauges(self, *, deadline=None):
-        timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
-        if timeout <= 0:
-            raise TimeoutError("metrics deadline expired")
-        status, body = self.request("/metrics", timeout=timeout, deadline=deadline)
+        status, body = self.request("/metrics", deadline=deadline)
         if status != 200:
             raise RuntimeError(f"metrics returned {status}")
         values = dict(line.split() for line in body.splitlines()
@@ -241,8 +246,7 @@ def request(daemon, method, path, body=None, *, expected=200, with_status=False,
         headers["Content-Type"] = "application/json"
         body = json.dumps(body).encode()
     try:
-        conn.request(method, path, body, headers)
-        status, data = read_response(conn, deadline)
+        status, data = exchange(conn, method, path, body, headers, deadline)
         statuses = expected if isinstance(expected, tuple) else (expected,)
         if status not in statuses:
             raise AssertionError((method, path, status, data[:500]))

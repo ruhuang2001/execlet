@@ -26,8 +26,9 @@ cleanup() {
     kill "$server_pid" 2>/dev/null
     wait "$server_pid" 2>/dev/null
   fi
-  ids=$(docker ps -aq --filter "label=execlet.owner=$OWNER")
-  [ -n "$ids" ] && docker rm -f $ids >/dev/null 2>&1
+  docker ps -aq --filter "label=execlet.owner=$OWNER" | while read -r id; do
+    docker rm -f "$id" >/dev/null 2>&1 || exit 1
+  done
 }
 trap cleanup EXIT
 
@@ -48,7 +49,6 @@ lacks() {
 
 note() { printf '\n== %s ==\n' "$1" | tee -a "$RESULTS"; }
 
-
 note "build"
 if [ "${E2E_COVERAGE:-0}" = "1" ]; then
   mkdir -p "$COVER_DIR"
@@ -56,7 +56,7 @@ if [ "${E2E_COVERAGE:-0}" = "1" ]; then
   mkdir -p "$BIN"
   {
     (cd "$ROOT" && go build -cover -covermode=atomic -coverpkg=./... -o "$BIN/execletd" ./cmd/execletd) &&
-    (cd "$ROOT" && go build -cover -covermode=atomic -coverpkg=./... -o "$BIN/execletctl" ./cmd/execletctl)
+      (cd "$ROOT" && go build -cover -covermode=atomic -coverpkg=./... -o "$BIN/execletctl" ./cmd/execletctl)
   } >"$OUT/build.txt" 2>&1 || {
     echo "instrumented build failed; see $OUT/build.txt" | tee -a "$RESULTS"
     exit 1
@@ -70,7 +70,6 @@ else
   }
   pass "binaries built"
 fi
-
 
 note "server startup"
 "$BIN/execletd" -addr "127.0.0.1:$PORT" >"$SERVER_LOG" 2>&1 &
@@ -88,8 +87,13 @@ check "python-image" "default code sandbox can use uv offline and still has pip;
 python3 -B "$ROOT/scripts/e2e-cli-cleanup.py" "$BIN/execletctl" "$SANDBOX_DOMAIN" "$OUT/cli-cleanup" >"$OUT/cli-cleanup.log" 2>&1
 check "cli-cleanup" "command outcome and cleanup diagnostics; see $OUT/cli-cleanup.log" "$?" "0"
 
+if [ -z "${SANDBOX_E2B_IMAGE:-}" ]; then
+  SANDBOX_E2B_IMAGE=$(printf 'FROM alpine:3.20\nUSER 1000:1000\n' | docker build -q -) || exit 1
+  export SANDBOX_E2B_IMAGE
+fi
 (cd "$ROOT" && go test -race -tags docker ./internal/dockerbackend -run '^TestReal' -count=1 -v) >"$OUT/docker-backend.log" 2>&1
 check "docker-backend" "pause, eviction, OOM, env, cwd and name-conflict semantics; see $OUT/docker-backend.log" "$?" "0"
+contains "non-root stdin" "private staging, exact input and cleanup" "$OUT/docker-backend.log" "--- PASS: TestRealNonRootPrivateStdin "
 for t in TestRealCounterAdvancesAcrossPause TestRealExternalKillIsEvicted TestRealOOMIsOOM TestRealWorkingDirectoryIsPhysical TestRealEnvironmentSurvivesTheShell TestRealCommandPathWithEqualsIsNotAnAssignment TestRealWrapperDoesNotShadowImageVariables TestRealCreateNameConflict; do
   contains "$t ran" "test ran without skipping" "$OUT/docker-backend.log" "--- PASS: $t "
 done
@@ -97,17 +101,14 @@ done
 python3 "$ROOT/scripts/e2e-env/run.py" "$SANDBOX_DOMAIN" "$OUT/env-contract.json" >"$OUT/env-contract.log" 2>&1
 check "env-contract" "bounds, replay identity, secrecy and isolation; see $OUT/env-contract.log" "$?" "0"
 
-(cd "$ROOT" && go test -race -tags live ./sandbox-go -run '^TestLiveEnvRecoverySnapshotsInvocation$' -count=1 -v) >"$OUT/go-env-recovery.log" 2>&1
-check "go-env-recovery" "caller mutation preserves accepted invocation; see $OUT/go-env-recovery.log" "$?" "0"
-contains "go-env-recovery ran" "test ran without skipping" "$OUT/go-env-recovery.log" "--- PASS: TestLiveEnvRecoverySnapshotsInvocation"
+(cd "$ROOT" && go test -race -tags live ./sandbox-go -run '^TestLive' -skip '^TestLiveStdin$' -count=1 -v) >"$OUT/go-live.log" 2>&1
+check "go-live" "Go SDK contracts against execletd; see go-live.log" "$?" "0"
+contains "go-live ran" "execution recovery completed" "$OUT/go-live.log" "--- PASS: TestLiveEnvRecoverySnapshotsInvocation "
+contains "go-concurrency ran" "overlap, cancel and unknown outcome" "$OUT/go-live.log" "--- PASS: TestLiveConcurrency "
 python3 -B "$ROOT/scripts/e2e-concurrency/test_runner.py" -v >"$OUT/concurrency-runner.log" 2>&1
 check "concurrency-runner" "direct HTTP and failure cleanup; see $OUT/concurrency-runner.log" "$?" "0"
 python3 -E "$ROOT/scripts/e2e-concurrency/run.py" "$SANDBOX_DOMAIN" "$OUT/concurrency.json" >"$OUT/concurrency.log" 2>&1
 check "concurrency" "admission, lifecycle, retention and outcomes; see $OUT/concurrency.log" "$?" "0"
-
-(cd "$ROOT" && go test -race -tags live ./sandbox-go -run '^TestLiveConcurrency$' -count=1 -v) >"$OUT/go-concurrency.log" 2>&1
-check "go-concurrency" "SDK overlap, cancel and unknown outcome; see $OUT/go-concurrency.log" "$?" "0"
-contains "go-concurrency ran" "test ran without skipping" "$OUT/go-concurrency.log" "--- PASS: TestLiveConcurrency"
 
 "$BIN/execletctl" run --max-concurrent-executions 9 -- true >"$OUT/concurrency-invalid.out" 2>"$OUT/concurrency-invalid.err"
 check "concurrency-cli-invalid" "invalid slot limit is a usage error" "$?" "2"
@@ -117,7 +118,6 @@ concurrency_sb=$(sed -n 's/^sandbox: \(sbx_[a-z0-9]*\).*/\1/p' "$OUT/concurrency
 "$BIN/execletctl" inspect "$concurrency_sb" >"$OUT/concurrency-cli-inspect.txt" 2>&1
 contains "concurrency-cli-inspect" "CLI reports concurrency limit" "$OUT/concurrency-cli-inspect.txt" "max_concurrent_executions: 2"
 "$BIN/execletctl" kill "$concurrency_sb" >/dev/null 2>&1
-
 
 note "doctor"
 "$BIN/execletctl" doctor >"$OUT/doctor.txt" 2>"$OUT/doctor.err"
@@ -129,7 +129,6 @@ contains "doctor auth" "auth line printed" "$OUT/doctor.txt" "auth: ok"
 contains "doctor docker" "docker line printed" "$OUT/doctor.txt" "docker: ok"
 contains "doctor sandbox" "sandbox line printed" "$OUT/doctor.txt" "sandbox: ok"
 contains "doctor ready" "prints Ready" "$OUT/doctor.txt" "Ready"
-
 
 note "run: success"
 "$BIN/execletctl" run -- sh -c 'echo out; echo err >&2' >"$OUT/run.out" 2>"$OUT/run.err"
@@ -154,7 +153,6 @@ done
 note "run: nonzero status line"
 contains "run nonzero status" "nonzero exit is reported" "$OUT/exit-42.err" "exit 42"
 
-
 note "pause and resume"
 "$BIN/execletctl" pause "$sandbox_id" >"$OUT/pause.txt" 2>&1
 check "pause exit" "pause succeeds" "$?" "0"
@@ -162,7 +160,6 @@ contains "pause state" "sandbox is paused" "$OUT/pause.txt" "paused"
 "$BIN/execletctl" resume "$sandbox_id" >"$OUT/resume.txt" 2>&1
 check "resume exit" "resume succeeds" "$?" "0"
 contains "resume state" "sandbox is running" "$OUT/resume.txt" "running"
-
 
 note "logs, inspect, list"
 "$BIN/execletctl" run --sandbox "$sandbox_id" -- echo second >"$OUT/second.out" 2>"$OUT/second.err"
@@ -181,14 +178,18 @@ contains "inspect id" "inspect prints the id" "$OUT/inspect.txt" "id: $sandbox_i
 
 "$BIN/execletctl" list >"$OUT/list.txt" 2>&1
 check "list exit" "list succeeds" "$?" "0"
-contains "list line" "list prints ID STATE IMAGE CREATED" "$OUT/list.txt" "$sandbox_id running"
-
+image=$(sed -n 's/^image: //p' "$OUT/inspect.txt")
+created=$(sed -n 's/^created_at: //p' "$OUT/inspect.txt")
+if [ -n "$image" ] && [ -n "$created" ] && grep -Fxq "$sandbox_id running $image $created" "$OUT/list.txt"; then
+  pass "list line"
+else
+  fail "list line" "list must match inspect" "$(cat "$OUT/list.txt")" "$sandbox_id running $image $created"
+fi
 
 note "attach"
 "$BIN/execletctl" attach "$sandbox_id" "$exec_id" >"$OUT/attach.out" 2>"$OUT/attach.err"
 check "attach exit" "attach to a finished execution" "$?" "0"
 check "attach stdout" "attach replays retained output" "$(cat "$OUT/attach.out")" "second"
-
 
 note "ctrl+c"
 "$BIN/execletctl" run -- sleep 60 >"$OUT/cancel.out" 2>"$OUT/cancel.err" &
@@ -200,7 +201,6 @@ code=$?
 check "ctrl+c exit" "Ctrl+C returns 130" "$code" "130"
 contains "ctrl+c status" "final status line is printed after Ctrl+C" "$OUT/cancel.err" "(canceled)"
 
-
 note "oom"
 "$BIN/execletctl" run --image python:3.12-alpine --memory 64 -- \
   python3 -c 'x = bytearray(256*1024*1024)' >"$OUT/oom.out" 2>"$OUT/oom.err"
@@ -208,7 +208,6 @@ code=$?
 check "oom exit" "OOM exits 1" "$code" "1"
 contains "oom status" "OOM status line" "$OUT/oom.err" "(oom)"
 contains "oom hint" "OOM hint" "$OUT/oom.err" "hint: increase --memory"
-
 
 note "timeout"
 "$BIN/execletctl" run --timeout 5 -- sleep 30 >"$OUT/timeout.out" 2>"$OUT/timeout.err"
@@ -228,7 +227,7 @@ contains "exec-timeout state" "the sandbox was not killed" "$OUT/exec-timeout-in
 "$BIN/execletctl" kill "$exec_timeout_sandbox" >/dev/null 2>&1
 
 "$BIN/execletctl" run --env GREETING=hi --env 'PAIR=a=b' --cwd /tmp -- \
-  sh -c 'printf "%s|%s|%s" "$GREETING" "$PAIR" "$(pwd)"' \
+  sh -c "printf '%s|%s|%s' \"\$GREETING\" \"\$PAIR\" \"\$(pwd)\"" \
   >"$OUT/env-cwd.out" 2>"$OUT/env-cwd.err"
 check "env-cwd exit" "the probe command succeeds" "$?" "0"
 check "env-cwd applied" "the execution sees its environment and directory" \
@@ -236,7 +235,7 @@ check "env-cwd applied" "the execution sees its environment and directory" \
 
 env_sandbox=$(sed -n 's/^sandbox: \(sbx_[a-z0-9]*\).*/\1/p' "$OUT/env-cwd.err" | head -1)
 "$BIN/execletctl" run --sandbox "$env_sandbox" -- \
-  sh -c 'printf "%s" "${GREETING-<unset>}"' >"$OUT/env-second.out" 2>"$OUT/env-second.err"
+  sh -c "printf '%s' \"\${GREETING-<unset>}\"" >"$OUT/env-second.out" 2>"$OUT/env-second.err"
 check "env-second exit" "the second execution succeeds" "$?" "0"
 check "env-second isolated" "a later execution does not inherit the environment" \
   "$(cat "$OUT/env-second.out")" "<unset>"
@@ -283,7 +282,6 @@ check "relative-cwd exit" "a relative directory is rejected" "$?" "1"
 contains "relative-cwd message" "the rejection names the requirement" \
   "$OUT/relative-cwd.err" "must be an absolute path"
 
-
 note "hardening"
 "$BIN/execletctl" run --image python:3.12-alpine -- \
   sh -c 'if [ -r /sys/fs/cgroup/pids.max ]; then cat /sys/fs/cgroup/pids.max;
@@ -301,15 +299,16 @@ check "pids-request exit" "the probe command succeeds" "$?" "0"
 check "pids-request applied" "a requested pids limit reaches the cgroup" \
   "$(cat "$OUT/pids-request.out")" "128"
 
+interfaces="NR>2 {gsub(/ /,\"\",\$1); print \$1}"
 "$BIN/execletctl" run --image python:3.12-alpine --network none -- \
-  sh -c 'awk -F: "NR>2 {gsub(/ /,\"\",\$1); print \$1}" /proc/net/dev' \
+  awk -F: "$interfaces" /proc/net/dev \
   >"$OUT/network-none.out" 2>"$OUT/network-none.err"
 check "network-none exit" "the network probe succeeds" "$?" "0"
 check "network-none blocked" "--network none leaves only loopback" \
   "$(tr '\n' ' ' <"$OUT/network-none.out" | tr -s ' ' | sed 's/ $//')" "lo"
 
 "$BIN/execletctl" run --image python:3.12-alpine -- \
-  sh -c 'awk -F: "NR>2 {gsub(/ /,\"\",\$1); print \$1}" /proc/net/dev' \
+  awk -F: "$interfaces" /proc/net/dev \
   >"$OUT/network-bridge.out" 2>"$OUT/network-bridge.err"
 check "network-bridge exit" "the network probe succeeds" "$?" "0"
 if grep -qv '^lo$' "$OUT/network-bridge.out"; then
@@ -382,7 +381,6 @@ except PermissionError:
 check "cap_net_raw exit" "the capability probe succeeds" "$?" "0"
 check "cap_net_raw dropped" "CAP_NET_RAW is dropped" "$(cat "$OUT/capraw.out")" "raw-denied"
 
-
 note "404 hint"
 "$BIN/execletctl" inspect sbx_does_not_exist >"$OUT/notfound.out" 2>"$OUT/notfound.err"
 check "404 exit" "a missing sandbox exits 1" "$?" "1"
@@ -420,15 +418,24 @@ else
   kill "$evict_pid" 2>/dev/null
 fi
 
-
 note "auth"
 "$BIN/execletctl" run --timeout 0 -- sh -c 'true' >"$OUT/sweep.out" 2>"$OUT/sweep.err"
 sweep_sandbox=$(sed -n 's/^sandbox: \(sbx_[a-z0-9]*\).*/\1/p' "$OUT/sweep.err" | head -1)
 "$BIN/execletctl" run --sandbox "$sweep_sandbox" -- sleep 120 >"$OUT/sweep-stream.out" 2>"$OUT/sweep-stream.err" &
 stream_pid=$!
-sleep 1
+stream_ready=0
+for _ in $(seq 1 100); do
+  kill -0 "$stream_pid" 2>/dev/null || break
+  if grep -q '^execution: exe_' "$OUT/sweep-stream.err" &&
+    curl -fsS --max-time 1 "$SANDBOX_DOMAIN/metrics" | grep -Fx 'execlet_active_streams 1' >/dev/null; then
+    stream_ready=1
+    break
+  fi
+  sleep 0.1
+done
+check "shutdown stream ready" "client has an open stream before SIGTERM" "$stream_ready" "1"
 started=$SECONDS
-kill "$server_pid" 2>/dev/null
+kill "$server_pid" || fail "shutdown signal" "server must be alive" "dead" "running"
 wait "$server_pid" 2>/dev/null
 elapsed=$((SECONDS - started))
 for _ in $(seq 1 50); do
@@ -441,8 +448,13 @@ if kill -0 "$stream_pid" 2>/dev/null; then
 else
   pass "shutdown stream"
 fi
-leftover=$(docker ps -aq --filter "label=execlet.owner=$OWNER" | wc -l | tr -d ' ')
-check "shutdown sweep" "SIGTERM removes this process's containers" "$leftover" "0"
+wait "$stream_pid" 2>/dev/null
+stream_pid=""
+if leftover=$(docker ps -aq --filter "label=execlet.owner=$OWNER"); then
+  check "shutdown sweep" "SIGTERM removes this process's containers" "$leftover" ""
+else
+  fail "shutdown sweep" "cannot verify container cleanup" "docker ps failed" "success"
+fi
 if [ "$elapsed" -lt 5 ]; then
   pass "shutdown prompt"
 else
@@ -460,14 +472,13 @@ contains "auth hint" "auth hint" "$OUT/auth.err" "hint: set a valid SANDBOX_API_
 SANDBOX_API_KEY=e2e-secret "$BIN/execletctl" list >"$OUT/auth-ok.out" 2>&1
 check "auth ok" "a valid key works" "$?" "0"
 
-
 note "cleanup"
 kill "$server_pid" 2>/dev/null
 wait "$server_pid" 2>/dev/null
 server_pid=""
 docker ps -a --filter "label=execlet.owner=$OWNER" --format '{{.ID}} {{.Names}}' >"$OUT/containers.txt"
+check "container query" "Docker reports remaining containers" "$?" "0"
 check "containers" "no sandbox containers remain" "$(wc -l <"$OUT/containers.txt" | tr -d ' ')" "0"
-
 
 note "crash recovery"
 "$BIN/execletd" -addr "127.0.0.1:$PORT" >"$SERVER_LOG.crash" 2>&1 &
@@ -494,20 +505,24 @@ for _ in $(seq 1 50); do
   if curl -fsS "$SANDBOX_DOMAIN/healthz" >/dev/null 2>&1; then break; fi
   sleep 0.1
 done
-reclaimed=$(docker ps -a --filter "name=^${crash_container}$" --format '{{.ID}}' | wc -l | tr -d ' ')
-check "startup sweep" "the next start reclaims the orphan by owner label" "$reclaimed" "0"
+if reclaimed=$(docker ps -aq --filter "name=^${crash_container}$"); then
+  check "startup sweep" "the next start reclaims the orphan by owner label" "$reclaimed" ""
+else
+  fail "startup sweep" "cannot verify container cleanup" "docker ps failed" "success"
+fi
 contains "startup sweep log" "startup cleanup is reported" "$SERVER_LOG.restart" '"msg":"startup cleanup completed","removed":1'
 
 if [ "${E2E_COVERAGE:-0}" = "1" ]; then
   note "file API coverage scenarios"
-  if FILES_COVER_DIR="$COVER_DIR" bash "$ROOT/scripts/e2e-files.sh" "$OUT/files"; then
+  if FILES_COVER_DIR="$COVER_DIR" bash "$ROOT/scripts/e2e-files.sh" "$OUT/files" "$BIN"; then
     pass "file API coverage scenarios"
   else
     fail "file API coverage scenarios" "instrumented file E2E completes" "failed" "passed"
   fi
 fi
 
-
+trap - EXIT
+cleanup || fail "final cleanup" "remove remaining test containers" "failed" "success"
 echo | tee -a "$RESULTS"
 if [ "$failures" -eq 0 ]; then
   echo "PASS: all end-to-end checks passed" | tee -a "$RESULTS"

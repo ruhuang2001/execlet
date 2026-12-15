@@ -17,6 +17,9 @@ __pycache__/
 
 /sandbox-ts/node_modules/
 /sandbox-ts/dist/
+/sandbox-ts/etc/*.api.md
 /sandbox-ts/*.tgz
+/sandbox-ts/temp/
+/.tools/
 /internal/dockerbackend/guestbin/guest-linux-*
 .amp/portals/*

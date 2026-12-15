@@ -3,21 +3,46 @@
   "version": "0.1.0",
   "description": "Browser-safe TypeScript SDK for execlet",
   "type": "module",
-  "engines": { "node": ">=22" },
-  "files": ["dist", "README.md", "LICENSE"],
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
-    "./e2b": { "types": "./dist/e2b.d.ts", "import": "./dist/e2b.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./e2b": {
+      "types": "./dist/e2b.d.ts",
+      "import": "./dist/e2b.js"
+    }
   },
   "types": "./dist/index.d.ts",
   "sideEffects": false,
   "scripts": {
     "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\" && tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.check.json",
+    "lint": "eslint src",
+    "api-report": "mkdir -p etc && api-extractor run --local && api-extractor run --config api-extractor.e2b.json --local",
     "test": "bash ../scripts/e2e-typescript.sh",
     "prepack": "npm run build"
   },
-  "devDependencies": { "typescript": "5.9.3", "esbuild": "0.25.12" },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@microsoft/api-extractor": "7.61.0",
+    "esbuild": "0.25.12",
+    "eslint": "10.17.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.75.0"
+  },
   "license": "MIT",
-  "repository": { "type": "git", "url": "git+https://github.com/ruhuang2001/execlet.git", "directory": "sandbox-ts" }
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ruhuang2001/execlet.git",
+    "directory": "sandbox-ts"
+  }
 }

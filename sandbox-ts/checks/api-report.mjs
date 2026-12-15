@@ -9,6 +9,8 @@ function report(path) {
   const printer = ts.createPrinter({ removeComments: true });
   const print = node => printer.printNode(ts.EmitHint.Unspecified, node, source);
   const surface = new Map();
+  const interfaces = new Set();
+  const required = new Map();
   const add = (key, value) => {
     if (!surface.has(key)) surface.set(key, new Set());
     surface.get(key).add(value);
@@ -24,29 +26,34 @@ function report(path) {
     if (ts.isClassDeclaration(declaration) || ts.isInterfaceDeclaration(declaration) || ts.isEnumDeclaration(declaration)) {
       const head = print(declaration).split('{')[0].trim();
       add(name, head);
+      if (ts.isInterfaceDeclaration(declaration)) interfaces.add(name);
       for (const member of declaration.members) {
         const key = name + '.' + (member.name?.getText(source) ?? ts.SyntaxKind[member.kind]);
         add(key, print(member));
+        if (ts.isInterfaceDeclaration(declaration) && !member.questionToken) required.set(key, name);
       }
     } else {
       add(name, print(declaration));
     }
   }
   if (!surface.size) throw new Error('Empty API report in ' + path);
-  return surface;
+  return { surface, interfaces, required };
 }
 
 const before = report(process.argv[2]);
 const after = report(process.argv[3]);
 const problems = [];
-for (const [key, signatures] of before) {
+for (const [key, signatures] of before.surface) {
   for (const signature of signatures) {
-    if (!after.get(key)?.has(signature)) problems.push('Removed or changed ' + key + '\n  ' + signature);
+    if (!after.surface.get(key)?.has(signature)) problems.push('Removed or changed ' + key + '\n  ' + signature);
   }
+}
+for (const [key, name] of after.required) {
+  if (before.interfaces.has(name) && !before.required.has(key)) problems.push('Added required interface member ' + key);
 }
 if (problems.length) {
   console.error(problems.join('\n'));
   process.exitCode = 1;
 } else {
-  console.log('Preserved ' + before.size + ' TypeScript declarations and members');
+  console.log('Preserved ' + before.surface.size + ' TypeScript declarations and members');
 }

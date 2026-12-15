@@ -13,8 +13,18 @@ from urllib.parse import quote, urlencode
 from ._cancel import CancellationToken, _Cancellation
 from ._errors import Error
 from ._models import (
-    Capabilities, CommandAttachment, CreateSandboxRequest, CreateVolumeRequest, ExecuteRequest,
-    Execution, ExecutionKillResult, FileEntry, FileList, Sandbox, UpdateSandboxRequest, Volume,
+    Capabilities,
+    CommandAttachment,
+    CreateSandboxRequest,
+    CreateVolumeRequest,
+    ExecuteRequest,
+    Execution,
+    ExecutionKillResult,
+    FileEntry,
+    FileList,
+    Sandbox,
+    UpdateSandboxRequest,
+    Volume,
 )
 from ._transport import Transport, _StartAttempts
 
@@ -62,9 +72,7 @@ class SandboxAPI(Transport, ABC):
         return "/v1/sandboxes/" + quote(sandbox_id, safe="")
 
     def _execution_path(self, sandbox_id: str, execution_id: str) -> str:
-        return self._sandbox_path(sandbox_id) + "/executions/" + quote(
-            execution_id, safe=""
-        )
+        return self._sandbox_path(sandbox_id) + "/executions/" + quote(execution_id, safe="")
 
     @_public_cancellation
     def get_capabilities(self, *, cancel: CancellationToken | None = None) -> Capabilities:
@@ -78,7 +86,11 @@ class SandboxAPI(Transport, ABC):
             flags = self.get_capabilities(cancel=cancel).capabilities
         except Error as exc:
             if exc.status_code in {404, 405, 501} or (not exc.status_code and exc.code == "decode"):
-                raise Error("incompatible_server", "server does not advertise required capabilities", cause=exc) from exc
+                raise Error(
+                    "incompatible_server",
+                    "server does not advertise required capabilities",
+                    cause=exc,
+                ) from exc
             raise
         missing = set(required).difference(flags)
         if missing:
@@ -86,13 +98,22 @@ class SandboxAPI(Transport, ABC):
 
     @_public_cancellation
     def create_volume(
-        self, request: CreateVolumeRequest, *, cancel: CancellationToken | None = None,
+        self,
+        request: CreateVolumeRequest,
+        *,
+        cancel: CancellationToken | None = None,
     ) -> Volume:
         payload = request.to_dict()
         self.require_capabilities(_VOLUME_CAPABILITY, cancel=cancel)
-        return Volume.from_dict(self._json(
-            "POST", _VOLUMES_PATH, json_body=payload, cancel=cancel, retry=False,
-        ))
+        return Volume.from_dict(
+            self._json(
+                "POST",
+                _VOLUMES_PATH,
+                json_body=payload,
+                cancel=cancel,
+                retry=False,
+            )
+        )
 
     @_public_cancellation
     def list_volumes(self, *, cancel: CancellationToken | None = None) -> list[Volume]:
@@ -116,27 +137,39 @@ class SandboxAPI(Transport, ABC):
 
     @_public_cancellation
     def get_command(
-        self, sandbox_id: str, pid: int, *, cancel: CancellationToken | None = None,
+        self,
+        sandbox_id: str,
+        pid: int,
+        *,
+        cancel: CancellationToken | None = None,
     ) -> CommandAttachment:
         """Resolve a managed guest PID and its atomic live-attach event boundary."""
         if type(pid) is not int or pid <= 0:
             raise Error("invalid_request", "pid must be a positive integer")
         self.require_capabilities("e2b.background.v1", cancel=cancel)
         payload = self._json(
-            "GET", self._sandbox_path(sandbox_id) + "/commands/" + str(pid), cancel=cancel,
+            "GET",
+            self._sandbox_path(sandbox_id) + "/commands/" + str(pid),
+            cancel=cancel,
         )
-        execution = Execution.from_dict(payload.get("execution"))
+        execution = Execution.from_dict(payload.get("execution", {}))
         attached = CommandAttachment.from_dict({**payload, "execution": execution})
         if execution.sandbox_id != sandbox_id or execution.pid != pid:
             raise Error("decode", "command attachment identifies a different command")
         if not 0 <= attached.last_event_id < 2**64:
-            raise Error("decode", "command attachment has an invalid event boundary", execution=execution)
+            raise Error(
+                "decode", "command attachment has an invalid event boundary", execution=execution
+            )
         if execution.state not in {"running", "completed"}:
             raise Error("decode", "command attachment has an invalid state", execution=execution)
         return attached
 
     def kill_execution(
-        self, sandbox_id: str, execution_id: str, *, cancel: CancellationToken | None = None,
+        self,
+        sandbox_id: str,
+        execution_id: str,
+        *,
+        cancel: CancellationToken | None = None,
     ) -> ExecutionKillResult:
         """Request immediate group kill once; true requires a confirmed terminal outcome.
 
@@ -147,10 +180,12 @@ class SandboxAPI(Transport, ABC):
         try:
             self.require_capabilities("e2b.background.v1", cancel=cancel)
             payload = self._json(
-                "POST", self._execution_path(sandbox_id, execution_id) + "/kill",
-                cancel=cancel, retry=False,
+                "POST",
+                self._execution_path(sandbox_id, execution_id) + "/kill",
+                cancel=cancel,
+                retry=False,
             )
-            execution = Execution.from_dict(payload.get("execution"))
+            execution = Execution.from_dict(payload.get("execution", {}))
             result = ExecutionKillResult.from_dict({**payload, "execution": execution})
             if execution.id != execution_id or execution.sandbox_id != sandbox_id:
                 raise Error("backend_error", "kill response identifies a different execution")
@@ -161,12 +196,20 @@ class SandboxAPI(Transport, ABC):
                 raise Error("backend_error", "kill response does not confirm the requested signal")
             return result
         except _Cancellation as exc:
-            raise Error("backend_error", "kill acknowledgement was not confirmed",
-                        execution=identity, cause=exc) from exc
+            raise Error(
+                "backend_error",
+                "kill acknowledgement was not confirmed",
+                execution=identity,
+                cause=exc,
+            ) from exc
         except Error as exc:
             if exc.code in {"decode", "transport"}:
-                raise Error("backend_error", "kill acknowledgement was not confirmed",
-                            execution=identity, cause=exc) from exc
+                raise Error(
+                    "backend_error",
+                    "kill acknowledgement was not confirmed",
+                    execution=identity,
+                    cause=exc,
+                ) from exc
             if exc.execution is None:
                 exc.execution = identity
             raise
@@ -195,35 +238,35 @@ class SandboxAPI(Transport, ABC):
         )
 
     @_public_cancellation
-    def get_sandbox(
-        self, sandbox_id: str, *, cancel: CancellationToken | None = None
-    ) -> Sandbox:
-        return Sandbox.from_dict(
-            self._json("GET", self._sandbox_path(sandbox_id), cancel=cancel)
-        )
+    def get_sandbox(self, sandbox_id: str, *, cancel: CancellationToken | None = None) -> Sandbox:
+        return Sandbox.from_dict(self._json("GET", self._sandbox_path(sandbox_id), cancel=cancel))
 
     @_public_cancellation
     def update_sandbox(
-        self, sandbox_id: str, request: UpdateSandboxRequest, *,
+        self,
+        sandbox_id: str,
+        request: UpdateSandboxRequest,
+        *,
         cancel: CancellationToken | None = None,
     ) -> Sandbox:
         """Replace or extend the lifetime once; relative deadlines are not replayed."""
-        return Sandbox.from_dict(self._json(
-            "PATCH", self._sandbox_path(sandbox_id), json_body=request.to_dict(),
-            cancel=cancel, retry=False,
-        ))
+        return Sandbox.from_dict(
+            self._json(
+                "PATCH",
+                self._sandbox_path(sandbox_id),
+                json_body=request.to_dict(),
+                cancel=cancel,
+                retry=False,
+            )
+        )
 
     @_public_cancellation
-    def list_sandboxes(
-        self, *, cancel: CancellationToken | None = None
-    ) -> list[Sandbox]:
+    def list_sandboxes(self, *, cancel: CancellationToken | None = None) -> list[Sandbox]:
         payload = self._json("GET", "/v1/sandboxes", cancel=cancel)
         return [Sandbox.from_dict(item) for item in _resource_items(payload, "sandboxes")]
 
     @_public_cancellation
-    def pause_sandbox(
-        self, sandbox_id: str, *, cancel: CancellationToken | None = None
-    ) -> Sandbox:
+    def pause_sandbox(self, sandbox_id: str, *, cancel: CancellationToken | None = None) -> Sandbox:
         return Sandbox.from_dict(
             self._json("POST", self._sandbox_path(sandbox_id) + "/pause", cancel=cancel)
         )
@@ -237,9 +280,7 @@ class SandboxAPI(Transport, ABC):
         )
 
     @_public_cancellation
-    def kill_sandbox(
-        self, sandbox_id: str, *, cancel: CancellationToken | None = None
-    ) -> Sandbox:
+    def kill_sandbox(self, sandbox_id: str, *, cancel: CancellationToken | None = None) -> Sandbox:
         return Sandbox.from_dict(
             self._json("DELETE", self._sandbox_path(sandbox_id), cancel=cancel)
         )
@@ -283,12 +324,18 @@ class SandboxAPI(Transport, ABC):
                 raise Error("canceled", cause=exc) from exc
             if not cancel_remote:
                 raise Error(
-                    "wait_timeout", "stopped waiting; remote start may have been accepted",
+                    "wait_timeout",
+                    "stopped waiting; remote start may have been accepted",
                     execution=start.retained.execution if start.retained else None,
-                    idempotency_key=keyed_request.idempotency_key, cause=exc,
+                    idempotency_key=keyed_request.idempotency_key,
+                    cause=exc,
                 ) from exc
             return self._cancel_remote(
-                sandbox_id, execution_id=None, request=keyed_request, cause=exc, start=start,
+                sandbox_id,
+                execution_id=None,
+                request=keyed_request,
+                cause=exc,
+                start=start,
             )
         except Error as exc:
             if not exc.idempotency_key:
@@ -298,8 +345,13 @@ class SandboxAPI(Transport, ABC):
     def _start_attempt(self, start: _StartAttempts, body, cancel) -> Execution:
         payload = {}
         try:
-            payload = self._json("POST", self._sandbox_path(start.sandbox_id) + "/executions",
-                                 json_body=body, cancel=cancel, start=start)
+            payload = self._json(
+                "POST",
+                self._sandbox_path(start.sandbox_id) + "/executions",
+                json_body=body,
+                cancel=cancel,
+                start=start,
+            )
             execution = Execution.from_dict(payload)
             if execution.sandbox_id != start.sandbox_id:
                 raise Error("decode", "start response identifies a different sandbox")
@@ -310,7 +362,9 @@ class SandboxAPI(Transport, ABC):
             if isinstance(execution_id, str) and execution_id:
                 exc.execution = Execution(id=execution_id, sandbox_id=start.sandbox_id)
             raise
-        if start.retained and execution.id != start.retained.execution.id:
+        if start.retained and (
+            start.retained.execution is None or execution.id != start.retained.execution.id
+        ):
             raise start.retained
         return execution
 
@@ -330,9 +384,7 @@ class SandboxAPI(Transport, ABC):
     def list_executions(
         self, sandbox_id: str, *, cancel: CancellationToken | None = None
     ) -> list[Execution]:
-        payload = self._json(
-            "GET", self._sandbox_path(sandbox_id) + "/executions", cancel=cancel
-        )
+        payload = self._json("GET", self._sandbox_path(sandbox_id) + "/executions", cancel=cancel)
         return [Execution.from_dict(item) for item in _resource_items(payload, "executions")]
 
     @_public_cancellation
@@ -351,7 +403,8 @@ class SandboxAPI(Transport, ABC):
             self._json(
                 "POST",
                 self._execution_path(sandbox_id, execution_id) + "/cancel",
-                cancel=cancel, retry=retry,
+                cancel=cancel,
+                retry=retry,
             )
         )
 
@@ -363,9 +416,7 @@ class SandboxAPI(Transport, ABC):
         return FileEntry.from_dict(
             self._json(
                 "GET",
-                self._sandbox_path(sandbox_id)
-                + "/files/stat?"
-                + urlencode({"path": path}),
+                self._sandbox_path(sandbox_id) + "/files/stat?" + urlencode({"path": path}),
                 cancel=cancel,
             )
         )
@@ -376,15 +427,11 @@ class SandboxAPI(Transport, ABC):
     ) -> Sandbox:
         self.require_capabilities("sandbox.purge.v1", cancel=cancel)
         return Sandbox.from_dict(
-            self._json(
-                "DELETE", self._sandbox_path(sandbox_id) + "?purge=true", cancel=cancel
-            )
+            self._json("DELETE", self._sandbox_path(sandbox_id) + "?purge=true", cancel=cancel)
         )
 
     def _terminal_path(self, sandbox_id: str, terminal_id: str) -> str:
-        return (
-            self._sandbox_path(sandbox_id) + "/terminals/" + quote(terminal_id, safe="")
-        )
+        return self._sandbox_path(sandbox_id) + "/terminals/" + quote(terminal_id, safe="")
 
     @_public_cancellation
     def open_terminal(
@@ -398,7 +445,7 @@ class SandboxAPI(Transport, ABC):
         cancel: CancellationToken | None = None,
     ) -> str:
         self.require_capabilities("terminals.v1", cancel=cancel)
-        payload = {"rows": rows, "cols": cols}
+        payload: dict[str, Any] = {"rows": rows, "cols": cols}
         if command is not None:
             payload["command"] = command
         if cwd is not None:
@@ -483,24 +530,45 @@ class SandboxAPI(Transport, ABC):
     @_public_cancellation
     def _list_files_page(self, sandbox_id, path, limit, cursor, cancel) -> FileList:
         query = urlencode({"path": path, "limit": limit, "cursor": cursor})
-        payload = self._json("GET", self._sandbox_path(sandbox_id) + "/files/list?" + query, cancel=cancel)
+        payload = self._json(
+            "GET", self._sandbox_path(sandbox_id) + "/files/list?" + query, cancel=cancel
+        )
         return FileList.from_dict(payload)
 
     @_public_cancellation
     def read_archive(
-        self, sandbox_id: str, path: str, *, cancel: CancellationToken | None = None,
+        self,
+        sandbox_id: str,
+        path: str,
+        *,
+        cancel: CancellationToken | None = None,
     ) -> bytes:
         """Download a validated tar rooted at the selected file/directory name."""
         self.require_capabilities("files.archive.v1", cancel=cancel)
-        return self._request("GET", self._sandbox_path(sandbox_id) + "/files/archive?" + urlencode({"path": path}), cancel=cancel)
+        return self._request(
+            "GET",
+            self._sandbox_path(sandbox_id) + "/files/archive?" + urlencode({"path": path}),
+            cancel=cancel,
+        )
 
     @_public_cancellation
     def write_archive(
-        self, sandbox_id: str, path: str, data: bytes, *, cancel: CancellationToken | None = None,
+        self,
+        sandbox_id: str,
+        path: str,
+        data: bytes,
+        *,
+        cancel: CancellationToken | None = None,
     ) -> None:
         """Extract validated tar beneath an existing directory, without retries."""
         self.require_capabilities("files.archive.v1", cancel=cancel)
-        self._request("PUT", self._sandbox_path(sandbox_id) + "/files/archive?" + urlencode({"path": path}), body=data, cancel=cancel, retry=False)
+        self._request(
+            "PUT",
+            self._sandbox_path(sandbox_id) + "/files/archive?" + urlencode({"path": path}),
+            body=data,
+            cancel=cancel,
+            retry=False,
+        )
 
     @_public_cancellation
     def read_file(
@@ -529,7 +597,8 @@ class SandboxAPI(Transport, ABC):
             "PUT",
             self._sandbox_path(sandbox_id) + "/files?" + urlencode({"path": path}),
             body=data,
-            cancel=cancel, optional_no_content=True,
+            cancel=cancel,
+            optional_no_content=True,
         )
         return FileEntry.from_dict(payload) if payload is not None else None
 
@@ -555,8 +624,12 @@ class SandboxAPI(Transport, ABC):
 
     @abstractmethod
     def _cancel_remote(
-        self, sandbox_id: str, execution_id: str | None, *,
-        request: ExecuteRequest | None = None, cause: BaseException | None = None,
+        self,
+        sandbox_id: str,
+        execution_id: str | None,
+        *,
+        request: ExecuteRequest | None = None,
+        cause: BaseException | None = None,
         start: _StartAttempts | None = None,
     ) -> NoReturn:
         """Recover and confirm cancellation, then raise its typed outcome."""

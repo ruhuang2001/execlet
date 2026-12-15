@@ -14,6 +14,7 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any, Literal, overload
 from urllib.parse import urlsplit
 
 from ._cancel import CancellationToken, _Cancellation
@@ -82,7 +83,11 @@ def _status_error(status: int, body: bytes, *, start_sandbox_id: str | None = No
     execution = None
     if status in (502, 503) and start_sandbox_id is not None:
         if status == 502 and (not isinstance(execution_id, str) or not execution_id):
-            match = re.search(r"\bretained execution ([^;\s]+)", message) if isinstance(message, str) else None
+            match = (
+                re.search(r"\bretained execution ([^;\s]+)", message)
+                if isinstance(message, str)
+                else None
+            )
             execution_id = match.group(1) if match else None
         if isinstance(execution_id, str) and execution_id:
             execution = Execution(id=execution_id, sandbox_id=start_sandbox_id)
@@ -134,7 +139,10 @@ class _Deadlines:
 
 class Transport:
     def __init__(
-        self, *, domain: str = "", api_key: str = "",
+        self,
+        *,
+        domain: str = "",
+        api_key: str = "",
         max_retries: int | None = None,
     ):
         domain = domain or os.environ.get("SANDBOX_DOMAIN") or "http://localhost:8080"
@@ -145,8 +153,10 @@ class Transport:
             port = url.port
         except ValueError as exc:
             raise Error("config", "invalid domain", cause=exc) from exc
-        if url.scheme not in {"http", "https"} or not url.hostname or (
-            url.username is not None or url.password is not None or url.query or url.fragment
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or (url.username is not None or url.password is not None or url.query or url.fragment)
         ):
             raise Error("config", "domain must be an HTTP(S) origin or path prefix")
         if max_retries is None:
@@ -177,7 +187,9 @@ class Transport:
             except Exception:
                 pass
 
-    def _acquire(self, timeout: float | None, *, allow_reuse: bool) -> tuple[http.client.HTTPConnection, bool]:
+    def _acquire(
+        self, timeout: float | None, *, allow_reuse: bool
+    ) -> tuple[http.client.HTTPConnection, bool]:
         if allow_reuse:
             while True:
                 with self._pool_lock:
@@ -198,10 +210,14 @@ class Transport:
                 except (OSError, ValueError):
                     conn.close()
         connection_type = (
-            http.client.HTTPSConnection if self._url.scheme == "https"
+            http.client.HTTPSConnection
+            if self._url.scheme == "https"
             else http.client.HTTPConnection
         )
-        return connection_type(self._url.hostname, self._port, timeout=timeout), False
+        hostname = self._url.hostname
+        if hostname is None:
+            raise Error("config", "domain must contain a hostname")
+        return connection_type(hostname, self._port, timeout=timeout), False
 
     def _release(self, conn: http.client.HTTPConnection) -> None:
         with self._pool_lock:
@@ -238,6 +254,7 @@ class Transport:
             timeout = max(0.001, timeout)
         conn, reused = self._acquire(timeout, allow_reuse=allow_reuse)
         unregister = None
+        deadline_interrupt = None
         dispatched = False
         response = None
         keep_alive = False
@@ -261,6 +278,7 @@ class Transport:
                 unregister = cancel._register(interrupt)
                 if cancel._deadline is not None:
                     self._deadlines.add(interrupt, cancel._deadline)
+                    deadline_interrupt = interrupt
                 cancel._check()
             dispatched = True
             conn.request(method, target_path, body, request_headers)
@@ -284,8 +302,8 @@ class Transport:
         finally:
             if unregister is not None:
                 unregister()
-                if cancel._deadline is not None:
-                    self._deadlines.remove(interrupt)
+                if deadline_interrupt is not None:
+                    self._deadlines.remove(deadline_interrupt)
             if keep_alive and not (cancel is not None and cancel.cancelled):
                 self._release(conn)
             else:
@@ -293,8 +311,46 @@ class Transport:
                     response.close()
                 conn.close()
 
-    def _request(self, method, path, *, body=None, json_body=None, cancel=None, retry=True,
-                 optional_no_content=False, start: _StartAttempts | None = None):
+    @overload
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        json_body: object | None = None,
+        cancel: CancellationToken | None = None,
+        retry: bool | Literal["503-only"] = True,
+        optional_no_content: Literal[False] = False,
+        start: _StartAttempts | None = None,
+    ) -> bytes: ...
+
+    @overload
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        json_body: object | None = None,
+        cancel: CancellationToken | None = None,
+        retry: bool | Literal["503-only"] = True,
+        optional_no_content: Literal[True],
+        start: _StartAttempts | None = None,
+    ) -> bytes | None: ...
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        json_body: object | None = None,
+        cancel: CancellationToken | None = None,
+        retry: bool | Literal["503-only"] = True,
+        optional_no_content: bool = False,
+        start: _StartAttempts | None = None,
+    ) -> bytes | None:
         headers = {}
         if json_body is not None:
             try:
@@ -320,13 +376,19 @@ class Transport:
                                 return None
                             return data
                         after = response.getheader("Retry-After", "")
-                        error = _status_error(response.status, data, start_sandbox_id=start.sandbox_id if start else None)
+                        error = _status_error(
+                            response.status,
+                            data,
+                            start_sandbox_id=start.sandbox_id if start else None,
+                        )
                         if start and start.retained is None and error.execution is not None:
                             start.retained = error
                 except Error as exc:
                     error = exc
                     dispatched = dispatched or getattr(exc, "_dispatched", False)
-                can_retry = error.status_code == 503 if retry == "503-only" else retry and error.retryable
+                can_retry = (
+                    error.status_code == 503 if retry == "503-only" else retry and error.retryable
+                )
                 if not can_retry or attempt == self._max_retries:
                     raise error
                 _sleep(_backoff(attempt, after), cancel)
@@ -334,7 +396,17 @@ class Transport:
             exc.dispatched = exc.dispatched or dispatched
             raise
 
-    def _json(self, method, path, **kwargs):
+    @overload
+    def _json(
+        self, method: str, path: str, *, optional_no_content: Literal[False] = False, **kwargs: Any
+    ) -> dict[str, Any]: ...
+
+    @overload
+    def _json(
+        self, method: str, path: str, *, optional_no_content: Literal[True], **kwargs: Any
+    ) -> dict[str, Any] | None: ...
+
+    def _json(self, method: str, path: str, **kwargs: Any) -> dict[str, Any] | None:
         data = self._request(method, path, **kwargs)
         if data is None:
             return None

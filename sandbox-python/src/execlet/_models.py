@@ -25,7 +25,7 @@ class _Model:
         for key, value in data.items():
             if key not in known:
                 continue
-            annotation = definitions[key].type
+            annotation = str(definitions[key].type)
             if value is None and "None" in annotation:
                 continue
             expected = annotation.split(" | ")[0]
@@ -33,7 +33,9 @@ class _Model:
                 "str": lambda: isinstance(value, str),
                 "int": lambda: type(value) is int,
                 "bool": lambda: type(value) is bool,
-                "list[str]": lambda: isinstance(value, list) and all(isinstance(v, str) for v in value),
+                "list[str]": lambda: (
+                    isinstance(value, list) and all(isinstance(v, str) for v in value)
+                ),
             }.get(expected)
             if valid is not None and not valid():
                 raise Error("decode", "invalid response field: " + key)
@@ -80,13 +82,21 @@ class VolumeMount(_Model):
 
         if isinstance(self.path, str) and len(self.path) > 4096:
             raise Error("invalid_request", "mount path exceeds 4096 bytes")
-        if not isinstance(self.volume_id, str) or not self.volume_id or (
-            not isinstance(self.path, str) or not self.path.startswith("/mnt/") or any(
-                part in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part)
-                for part in self.path.split("/")[2:]
+        if (
+            not isinstance(self.volume_id, str)
+            or not self.volume_id
+            or (
+                not isinstance(self.path, str)
+                or not self.path.startswith("/mnt/")
+                or any(
+                    part in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part)
+                    for part in self.path.split("/")[2:]
+                )
             )
         ):
-            raise Error("invalid_request", "mounts require a volume_id and a canonical path below /mnt")
+            raise Error(
+                "invalid_request", "mounts require a volume_id and a canonical path below /mnt"
+            )
         if self.read_only is not None and type(self.read_only) is not bool:
             raise Error("invalid_request", "mount read_only must be a boolean")
         payload: dict[str, Any] = {"volume_id": self.volume_id, "path": self.path}
@@ -192,7 +202,9 @@ class CreateVolumeRequest(_Request):
 
         size = self.size_bytes
         if type(size) is not int or not 16 * _MIB <= size <= (1 << 40) or size % _MIB:
-            raise Error("invalid_request", "size_bytes must be a whole MiB between 16 MiB and 1 TiB")
+            raise Error(
+                "invalid_request", "size_bytes must be a whole MiB between 16 MiB and 1 TiB"
+            )
         return {"size_bytes": size}
 
 
@@ -231,8 +243,12 @@ class CreateSandboxRequest(_Request):
             path = entry["path"]
             for prior in entries:
                 other = prior["path"]
-                if (entry["volume_id"] == prior["volume_id"] or path == other or
-                        path.startswith(other + "/") or other.startswith(path + "/")):
+                if (
+                    entry["volume_id"] == prior["volume_id"]
+                    or path == other
+                    or path.startswith(other + "/")
+                    or other.startswith(path + "/")
+                ):
                     raise Error("invalid_request", "mounts cannot repeat a volume or overlap")
             entries.append(entry)
         if entries:
@@ -262,9 +278,14 @@ class ExecuteRequest(_Request):
 
         if self.timeout_ms is not None:
             if type(self.timeout_ms) is not int or not 0 <= self.timeout_ms <= 9_223_372_036_854:
-                raise Error("invalid_request", "timeout_ms must be nonnegative integer milliseconds within the server duration range")
+                raise Error(
+                    "invalid_request",
+                    "timeout_ms must be nonnegative integer milliseconds within the server duration range",
+                )
             if self.timeout_seconds is not None:
-                raise Error("invalid_request", "timeout_ms and timeout_seconds are mutually exclusive")
+                raise Error(
+                    "invalid_request", "timeout_ms and timeout_seconds are mutually exclusive"
+                )
         return super().to_dict()
 
 
@@ -304,4 +325,6 @@ class FileList(_Model):
 
         if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
             raise Error("decode", "file list entries must be an array")
-        return super().from_dict({**data, "entries": [FileEntry.from_dict(item) for item in data["entries"]]})
+        return super().from_dict(
+            {**data, "entries": [FileEntry.from_dict(item) for item in data["entries"]]}
+        )

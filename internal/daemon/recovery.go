@@ -104,6 +104,7 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 			unsafe = true
 			sb.container = ""
 		}
+		pauseDue := false
 		if !unsafe {
 			live, err := s.backend.Liveness(ctx, sb.container)
 			if err != nil {
@@ -119,8 +120,8 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 						sb.killReason = &reason
 					} else if len(sb.running) != 0 {
 						unsafe = true
-					} else if err := s.pauseLocked(ctx, sb, now); err != nil && sb.state != StatePaused {
-						return fmt.Errorf("pause expired sandbox %s during recovery: %w", sb.id, err)
+					} else {
+						pauseDue = true
 					}
 				}
 			}
@@ -176,6 +177,14 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 				return err
 			}
 			unsafe = !attached
+		}
+		if !unsafe && pauseDue {
+			if err := s.pauseLocked(ctx, sb, s.now()); err != nil && sb.state != StatePaused {
+				if !errors.Is(err, ErrNotFound) {
+					return fmt.Errorf("pause expired sandbox %s during recovery: %w", sb.id, err)
+				}
+				unsafe = true
+			}
 		}
 		if unsafe {
 			sb.state = StateKilled

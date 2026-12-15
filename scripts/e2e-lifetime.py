@@ -14,6 +14,7 @@ Failure scenarios:
 """
 
 import argparse
+import json
 import secrets
 import sys
 import time
@@ -40,6 +41,49 @@ def wait_for_docker_pause(daemon, container, timeout=10):
     raise AssertionError((container, latest))
 
 
+def policy_restart(server, image, work):
+    state = work / "state"
+    state.mkdir(mode=0o700, parents=True)
+    daemon = Daemon(server, work, state_dir=state)
+    image = daemon.image_id(image)
+    daemon.set_policy({
+        "max_sandboxes": 2, "total_memory_mb": 512, "total_pids": 256,
+        "total_nano_cpus": 2000000000, "allowed_images": [image], "allowed_networks": ["none"],
+    })
+    spec = {"image": image, "network": "none", "memory_mb": 128, "pids_limit": 64,
+            "nano_cpus": 1000000000, "timeout_seconds": 60, "timeout_action": "pause"}
+    with daemon.running():
+        base = "/v1/sandboxes"
+        sandbox = request(daemon, "POST", base, spec, expected=201)
+        path = base + "/" + sandbox["id"]
+        container, = daemon.owned(sandbox["id"])
+        request(daemon, "PATCH", path, {"timeout_seconds": 1})
+        daemon.stop(crash=True)
+        time.sleep(1.1)
+        daemon.start()
+        paused = request(daemon, "GET", path)
+        assert paused["state"] == "paused" and paused["expires_at"] is None, paused
+        wait_for_docker_pause(daemon, container)
+        assert request(daemon, "POST", path + "/resume")["state"] == "running"
+        assert daemon.owned(sandbox["id"]) == [container]
+        request(daemon, "DELETE", path)
+        other = request(daemon, "POST", base, spec, expected=201)
+        daemon.stop(crash=True)
+        record = state / (sandbox["id"] + ".json")
+        legacy = json.loads(record.read_text())
+        legacy["sandbox"].update(timeout_seconds=9223372037, idle_timeout_seconds=9223372038)
+        record.write_text(json.dumps(legacy))
+        daemon.start()
+        migrated = request(daemon, "GET", path)
+        assert migrated["state"] == "killed"
+        assert migrated["timeout_seconds"] == migrated["idle_timeout_seconds"] == 9223372036
+        other_path = base + "/" + other["id"]
+        assert request(daemon, "GET", other_path)["state"] == "running"
+        request(daemon, "DELETE", other_path)
+        daemon.require_empty()
+        return {"resumed_container": container, "legacy_timeout_seconds": migrated["timeout_seconds"]}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--server", required=True)
@@ -53,6 +97,7 @@ def main():
 
     work = args.out / "daemon-work"
     with report(args.out / "acceptance.json") as result:
+        result["policy_restart"] = policy_restart(args.server, args.image, args.out / "policy")
         work.mkdir(mode=0o700, exist_ok=False)
         state = Path(work) / "state"
         state.mkdir(mode=0o700)

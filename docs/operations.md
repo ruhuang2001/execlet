@@ -243,8 +243,14 @@ does not issue another start. A transient Docker transport failure can
 prevent startup until connectivity returns. An unverified job, an expired
 kill-policy sandbox, a filtered network, a paused busy container or an active
 interactive terminal causes conservative retirement of the affected sandbox.
-Recovery can pause an eligible idle sandbox whose pause deadline passed
-during downtime. Graceful shutdown still terminates active work. Process checkpoints and transfer to a
+Recovery verifies deployment limits before pausing an eligible idle sandbox
+whose pause deadline passed during downtime. If the container disappears
+before the pause, recovery retires that sandbox and continues.
+For older records, recovery caps oversized lifetime and idle intervals at
+9,223,372,036 seconds and honors any stored absolute deadline. New requests
+above that limit return `400 invalid_request`.
+
+Graceful shutdown still terminates active work. Process checkpoints and transfer to a
 second host have a separate [design](checkpoint-and-failover.md).
 
 For an eligible native execution the guest tracks the whole Linux session:

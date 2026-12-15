@@ -31,6 +31,7 @@ func main() {
 	stateDir := flag.String("state-dir", "", "private local directory for durable output and restart recovery")
 	recoverRunning := flag.Bool("recover-running", false, "reattach eligible guest commands after a daemon crash (requires -state-dir and -guest-agent auto)")
 	guestMode := flag.String("guest-agent", "auto", "guest agent mode (auto or off)")
+	sseWriteTimeout := flag.Duration("sse-write-timeout", daemon.DefaultSSEWriteTimeout, "maximum duration of one SSE response write")
 	flag.Parse()
 
 	if *showVersion {
@@ -39,6 +40,10 @@ func main() {
 	}
 	if *recoverRunning && (*stateDir == "" || *guestMode != "auto") {
 		slog.Error("-recover-running requires -state-dir and -guest-agent auto")
+		os.Exit(1)
+	}
+	if *sseWriteTimeout <= 0 {
+		slog.Error("-sse-write-timeout must be positive")
 		os.Exit(1)
 	}
 
@@ -121,7 +126,9 @@ func main() {
 	go func() { defer close(reaperDone); store.Run(ctx) }()
 
 	shuttingDown := make(chan struct{})
-	handler := daemon.NewHandler(store, version).WithShutdown(shuttingDown)
+	handler := daemon.NewHandler(store, version).
+		WithShutdown(shuttingDown).
+		WithSSEWriteTimeout(*sseWriteTimeout)
 	if key := os.Getenv("SANDBOX_API_KEY"); key != "" {
 		handler = handler.WithAPIKey(key)
 	}

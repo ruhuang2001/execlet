@@ -26,9 +26,12 @@ cleanup() {
     kill "$server_pid" 2>/dev/null
     wait "$server_pid" 2>/dev/null
   fi
-  docker ps -aq --filter "label=execlet.owner=$OWNER" | while read -r id; do
-    docker rm -f "$id" >/dev/null 2>&1 || exit 1
-  done
+  local ids id rc=0
+  ids=$(docker ps -aq --filter "label=execlet.owner=$OWNER") || return 1
+  while read -r id; do
+    [ -z "$id" ] || docker rm -f "$id" >/dev/null || rc=1
+  done <<<"$ids"
+  return "$rc"
 }
 trap cleanup EXIT
 

@@ -4,6 +4,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/artifacts/files-e2e}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+BIN=${2:-}
+if [ -n "$BIN" ]; then BIN=$(cd "$BIN" && pwd); fi
 cd "$ROOT"
 rm -f "$OUT/PASS" "$OUT/results.json" "$OUT/archive-results.json" "$OUT/memory-results.json"
 PORT=${E2E_FILES_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')}
@@ -46,14 +48,14 @@ if [ "${E2E_COVERAGE:-0}" = "1" ]; then
   export GOCOVERDIR
   BUILD_FLAGS+=(-cover -covermode=atomic -coverpkg=./...)
 fi
-if [ -n "${2:-}" ]; then
-  cp "$2/execletd" "$2/execletctl" "$OUT/"
-else
-  go build "${BUILD_FLAGS[@]}" -o "$OUT/execletd" ./cmd/execletd
-  go build "${BUILD_FLAGS[@]}" -o "$OUT/execletctl" ./cmd/execletctl
-fi
 {
-  go build "${BUILD_FLAGS[@]}" -o "$OUT/go-files" ./scripts/file-e2e &&
+  if [ -n "$BIN" ]; then
+    cp "$BIN/execletd" "$BIN/execletctl" "$OUT/"
+  else
+    go build "${BUILD_FLAGS[@]}" -o "$OUT/execletd" ./cmd/execletd &&
+      go build "${BUILD_FLAGS[@]}" -o "$OUT/execletctl" ./cmd/execletctl
+  fi &&
+    go build "${BUILD_FLAGS[@]}" -o "$OUT/go-files" ./scripts/file-e2e &&
     go build "${BUILD_FLAGS[@]}" -o "$OUT/memory-files" ./scripts/file-e2e/memory
 } >"$OUT/build.log" 2>&1 || {
   cat "$OUT/build.log" >&2; exit 1

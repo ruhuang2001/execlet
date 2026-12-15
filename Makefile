@@ -220,19 +220,28 @@ journal-e2e: build
 guest-idle-bench: build
 	$(PYTHON) scripts/e2e-guest-idle.py --server "$(SERVER)" --out "$(ARTIFACTS)"/bench/guest-idle.json
 
-feature-e2e: build typescript-build lifetime-e2e retention-e2e sse-e2e journal-e2e
+.PHONY: lifecycle-e2e storage-e2e mcp-e2e guest-e2e
+feature-e2e: lifecycle-e2e storage-e2e mcp-e2e guest-e2e
+
+lifecycle-e2e: lifetime-e2e retention-e2e sse-e2e
+
+storage-e2e: journal-e2e
+	$(PYTHON) scripts/e2e-output-retention.py --server "$(SERVER)" --out "$(ARTIFACTS)"/output-retention
+	$(PYTHON) scripts/e2e-templates.py --out "$(ARTIFACTS)"/templates
+	$(PYTHON) scripts/e2e-prewarm.py --samples 2 --out "$(ARTIFACTS)"/prewarm-e2e
+	$(PYTHON) scripts/e2e-prewarm-shutdown.py --out "$(ARTIFACTS)"/prewarm-shutdown
+
+mcp-e2e: agent
 	$(PYTHON) scripts/e2e-mcp.py "$(ARTIFACTS)"/mcp-e2e
+
+guest-e2e: build typescript-build
 	$(PYTHON) scripts/e2e-guest.py --samples 2 --out "$(ARTIFACTS)"/guest
 	$(PYTHON) scripts/e2e-guest-faults.py --out "$(ARTIFACTS)"/guest-faults
 	$(PYTHON) scripts/e2e-guest-boundaries.py --out "$(ARTIFACTS)"/guest-boundaries
 	$(PYTHON) scripts/guest-transport-probe.py --out "$(ARTIFACTS)"/guest-transport
 	$(PYTHON) scripts/e2e-terminal.py --out "$(ARTIFACTS)"/terminal
 	$(PYTHON) scripts/e2e-terminal-sdks.py --out "$(ARTIFACTS)"/terminal-sdks
-	$(PYTHON) scripts/e2e-output-retention.py --server "$(SERVER)" --out "$(ARTIFACTS)"/output-retention
 	$(PYTHON) scripts/egress-e2e/run.py --out "$(ARTIFACTS)"/egress
-	$(PYTHON) scripts/e2e-templates.py --out "$(ARTIFACTS)"/templates
-	$(PYTHON) scripts/e2e-prewarm.py --samples 2 --out "$(ARTIFACTS)"/prewarm-e2e
-	$(PYTHON) scripts/e2e-prewarm-shutdown.py --out "$(ARTIFACTS)"/prewarm-shutdown
 
 runtime-image:
 	docker build --target minimal -t execlet-guest:minimal -f examples/guest/Dockerfile.agent-minimal examples/guest

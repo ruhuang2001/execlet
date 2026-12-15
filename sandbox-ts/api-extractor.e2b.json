@@ -1,0 +1,10 @@
+{
+  "extends": "./api-extractor.json",
+  "mainEntryPointFilePath": "./dist/e2b.d.ts",
+  "apiReport": {
+    "enabled": true,
+    "reportFolder": "./etc",
+    "reportFileName": "execlet-e2b.api.md",
+    "reportTempFolder": "./temp/api-extractor-e2b"
+  }
+}

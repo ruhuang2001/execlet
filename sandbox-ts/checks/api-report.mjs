@@ -1,0 +1,52 @@
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+
+function report(path) {
+  const text = readFileSync(path, 'utf8').split('```ts\n')[1]?.split('```')[0];
+  if (!text?.trim()) throw new Error('Missing API Extractor output in ' + path);
+  const source = ts.createSourceFile('api.d.ts', text, ts.ScriptTarget.Latest, true);
+  if (source.parseDiagnostics.length) throw new Error('Invalid API report in ' + path);
+  const printer = ts.createPrinter({ removeComments: true });
+  const print = node => printer.printNode(ts.EmitHint.Unspecified, node, source);
+  const surface = new Map();
+  const add = (key, value) => {
+    if (!surface.has(key)) surface.set(key, new Set());
+    surface.get(key).add(value);
+  };
+  for (const declaration of source.statements) {
+    if (ts.isEmptyStatement(declaration)) continue;
+    if (ts.isExportDeclaration(declaration)) {
+      for (const item of declaration.exportClause.elements) add(item.name.text, print(item));
+      continue;
+    }
+    const name = declaration.name?.text;
+    if (!name) throw new Error('Unsupported API declaration in ' + path + '\n' + print(declaration));
+    if (ts.isClassDeclaration(declaration) || ts.isInterfaceDeclaration(declaration) || ts.isEnumDeclaration(declaration)) {
+      const head = print(declaration).split('{')[0].trim();
+      add(name, head);
+      for (const member of declaration.members) {
+        const key = name + '.' + (member.name?.getText(source) ?? ts.SyntaxKind[member.kind]);
+        add(key, print(member));
+      }
+    } else {
+      add(name, print(declaration));
+    }
+  }
+  if (!surface.size) throw new Error('Empty API report in ' + path);
+  return surface;
+}
+
+const before = report(process.argv[2]);
+const after = report(process.argv[3]);
+const problems = [];
+for (const [key, signatures] of before) {
+  for (const signature of signatures) {
+    if (!after.get(key)?.has(signature)) problems.push('Removed or changed ' + key + '\n  ' + signature);
+  }
+}
+if (problems.length) {
+  console.error(problems.join('\n'));
+  process.exitCode = 1;
+} else {
+  console.log('Preserved ' + before.size + ' TypeScript declarations and members');
+}

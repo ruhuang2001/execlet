@@ -33,6 +33,9 @@ async function* readEvents(transport: Transport, path: string,
   let cursor = options.lastEventId ?? 0;
   let completed = false;
   let recovery: Promise<SandboxError> | undefined;
+  const confirmAbort = async () => {
+    if (recovery) throw await recovery;
+  };
   const abort = () => {
     if (!completed && !recovery) recovery = cancel();
     local.abort();
@@ -79,7 +82,7 @@ async function* readEvents(transport: Transport, path: string,
     }
   } finally {
     signal?.removeEventListener('abort', abort);
-    if (recovery) throw await recovery;
+    if (recovery) await confirmAbort();
   }
 }
 

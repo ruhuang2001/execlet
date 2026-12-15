@@ -377,9 +377,12 @@ def run(args):
     stopped = threading.Event()
     previous = {sig: signal.signal(sig, lambda *_: stopped.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
+        order = [(lang, case) for lang in languages for case in selected]
+        if jobs > 1:
+            order.sort(key=lambda pair: CASES[pair[1]]['budget'], reverse=True)
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             pending = {pool.submit(run_case, args.provider, out, env, lang, case, stopped): f'{lang}:{case}'
-                       for lang in languages for case in selected}
+                       for lang, case in order}
             for finished in as_completed(pending):
                 key = pending[finished]
                 try:

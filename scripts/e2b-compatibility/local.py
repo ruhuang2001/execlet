@@ -242,7 +242,7 @@ class DockerFault:
                                 return
 
         self.server = Server(self.path, Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
 
     def arm(self, fail):
         with self.lock:

@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -63,6 +64,33 @@ def docker_host():
     if not host.startswith("unix:///"):
         raise ValueError(f"a local Docker Unix socket is required, got {host!r}")
     return host
+
+
+def read_response(conn, deadline):
+    if deadline is None:
+        with conn.getresponse() as response:
+            return response.status, response.read()
+    sock = conn.sock
+
+    def interrupt():
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+    timer = threading.Timer(deadline - time.monotonic(), interrupt)
+    timer.start()
+    try:
+        with conn.getresponse() as response:
+            status, data = response.status, response.read()
+    except (OSError, http.client.HTTPException) as exc:
+        if time.monotonic() < deadline:
+            raise
+        raise TimeoutError("response deadline expired") from exc
+    finally:
+        timer.cancel()
+        timer.join()
+    if time.monotonic() >= deadline:
+        raise TimeoutError("response deadline expired")
+    return status, data
 
 
 class Daemon:
@@ -165,18 +193,21 @@ class Daemon:
                     raise
                 print(f"{self.owner}: {cleanup}", file=sys.stderr)
 
-    def request(self, path, timeout=10, *, authenticated=True):
+    def request(self, path, timeout=10, *, authenticated=True, deadline=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             headers = {"Authorization": "Bearer " + self.api_key} if authenticated else {}
             conn.request("GET", path, headers=headers)
-            response = conn.getresponse()
-            return response.status, response.read().decode()
+            status, data = read_response(conn, deadline)
+            return status, data.decode()
         finally:
             conn.close()
 
-    def gauges(self, *, timeout=10):
-        status, body = self.request("/metrics", timeout=timeout)
+    def gauges(self, *, deadline=None):
+        timeout = 10 if deadline is None else min(10, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError("metrics deadline expired")
+        status, body = self.request("/metrics", timeout=timeout, deadline=deadline)
         if status != 200:
             raise RuntimeError(f"metrics returned {status}")
         values = dict(line.split() for line in body.splitlines()
@@ -201,7 +232,7 @@ class Daemon:
             time.sleep(0.2)
 
 
-def request(daemon, method, path, body=None, *, expected=200, with_status=False, timeout=30):
+def request(daemon, method, path, body=None, *, expected=200, with_status=False, timeout=30, deadline=None):
     conn = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=timeout)
     headers = {"Authorization": "Bearer " + daemon.api_key}
     if isinstance(body, bytes):
@@ -211,13 +242,12 @@ def request(daemon, method, path, body=None, *, expected=200, with_status=False,
         body = json.dumps(body).encode()
     try:
         conn.request(method, path, body, headers)
-        response = conn.getresponse()
-        data = response.read()
+        status, data = read_response(conn, deadline)
         statuses = expected if isinstance(expected, tuple) else (expected,)
-        if response.status not in statuses:
-            raise AssertionError((method, path, response.status, data[:500]))
+        if status not in statuses:
+            raise AssertionError((method, path, status, data[:500]))
         value = json.loads(data) if data else None
-        return (response.status, value) if with_status else value
+        return (status, value) if with_status else value
     finally:
         conn.close()
 
@@ -226,7 +256,12 @@ def wait_for(daemon, path, predicate, timeout=15, interval=0.05):
     deadline = time.monotonic() + timeout
     latest = None
     while (remaining := deadline - time.monotonic()) > 0:
-        latest = request(daemon, "GET", path, timeout=min(30, remaining))
+        try:
+            latest = request(daemon, "GET", path, timeout=min(30, remaining), deadline=deadline)
+        except TimeoutError:
+            if time.monotonic() < deadline:
+                raise
+            break
         if time.monotonic() >= deadline:
             break
         if predicate(latest):

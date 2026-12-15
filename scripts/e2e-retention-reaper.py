@@ -25,12 +25,17 @@ from local import DockerFault
 def wait_cleanup_confirmed(daemon):
     deadline = time.monotonic() + 8
     pending = None
-    while (remaining := deadline - time.monotonic()) > 0:
-        pending = daemon.gauges(timeout=remaining)["cleanup_pending"]
-        if pending == 0 or time.monotonic() >= deadline:
+    while time.monotonic() < deadline:
+        try:
+            pending = daemon.gauges(deadline=deadline)["cleanup_pending"]
+        except TimeoutError:
+            if time.monotonic() < deadline:
+                raise
             break
+        if pending == 0:
+            return
         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-    assert pending == 0 and time.monotonic() < deadline, f"cleanup_pending={pending} at deadline"
+    raise TimeoutError(f"cleanup_pending={pending} at deadline")
 
 
 def main():

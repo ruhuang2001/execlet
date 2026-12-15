@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -230,10 +231,9 @@ func (h *Handler) terminalEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	controller := http.NewResponseController(w)
 	started := false
+	ctx, writer := h.newSSEStream(ctx, w)
+	defer writer.close()
 	for {
 		call, stop := backendCtx(ctx)
 		data, next, closed, err := t.backend.ReadTerminal(call, t.container, t.id, offset)
@@ -244,27 +244,34 @@ func (h *Handler) terminalEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		started = true
+		if !started {
+			if err := writer.start(ctx); err != nil {
+				return
+			}
+			started = true
+		}
+		var batch bytes.Buffer
 		if len(data) > 0 {
 			line, err := wirejson.Marshal(map[string]any{"data": data, "truncated": next-int64(len(data)) > offset})
 			if err != nil {
 				return
 			}
-			if _, err = fmt.Fprintf(w, "id: %d\nevent: stdout\ndata: %s\n\n", next, line); err != nil {
-				return
-			}
+			_, _ = fmt.Fprintf(&batch, "id: %d\nevent: stdout\ndata: %s\n\n", next, line)
 			offset = next
 		}
 		if closed {
-			_, _ = fmt.Fprint(w, "event: closed\ndata: {}\n\n")
+			_, _ = fmt.Fprint(&batch, "event: closed\ndata: {}\n\n")
 		}
-		if err := controller.Flush(); err != nil || closed {
+		if batch.Len() > 0 {
+			if err := writer.write(ctx, batch.Bytes()); err != nil {
+				return
+			}
+		}
+		if closed {
 			return
 		}
 		select {
 		case <-ctx.Done():
-			return
-		case <-h.shuttingDown:
 			return
 		default:
 		}

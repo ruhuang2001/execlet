@@ -11,23 +11,30 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ruhuang2001/execlet/internal/wirejson"
 )
 
 type Handler struct {
-	store        *Sandboxes
-	version      string
-	apiKey       string
-	shuttingDown <-chan struct{}
-	mux          *http.ServeMux
+	store           *Sandboxes
+	version         string
+	apiKey          string
+	shuttingDown    <-chan struct{}
+	sseWriteTimeout time.Duration
+	mux             *http.ServeMux
 }
 
 func NewHandler(store *Sandboxes, version string) *Handler {
-	h := &Handler{store: store, version: version}
+	h := &Handler{store: store, version: version, sseWriteTimeout: DefaultSSEWriteTimeout}
 	h.mux = h.buildMux()
+	return h
+}
+
+func (h *Handler) WithSSEWriteTimeout(timeout time.Duration) *Handler {
+	if timeout > 0 {
+		h.sseWriteTimeout = timeout
+	}
 	return h
 }
 
@@ -321,65 +328,15 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer stream.Close()
 
-	streamCtx, stopStream := context.WithCancel(r.Context())
-	defer stopStream()
-	if h.shuttingDown != nil {
-		go func() {
-			select {
-			case <-h.shuttingDown:
-				stopStream()
-			case <-streamCtx.Done():
-			}
-		}()
-	}
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeError(w, http.StatusInternalServerError, string(CodeInternal), "streaming is not supported")
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	var writeMu sync.Mutex
-	write := func(data []byte) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		if _, err := w.Write(data); err != nil {
-			return err
-		}
-		flusher.Flush()
-		return nil
+	streamCtx, writer := h.newSSEStream(r.Context(), w)
+	defer writer.close()
+	if err := writer.start(streamCtx); err != nil {
+		return
 	}
-
-	pingDone := make(chan struct{})
-	var pingWait sync.WaitGroup
-	pingWait.Add(1)
-	defer func() {
-		close(pingDone)
-		pingWait.Wait()
-	}()
-	go func() {
-		defer pingWait.Done()
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-pingDone:
-				return
-			case <-streamCtx.Done():
-				return
-			case <-ticker.C:
-				if err := write([]byte(": ping\n\n")); err != nil {
-					return
-				}
-			}
-		}
-	}()
-
 	for {
 		events, done, err := stream.Next(streamCtx)
 		if err != nil {
@@ -394,7 +351,7 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 				}
 				batch.Write(data)
 			}
-			if err := write(batch.Bytes()); err != nil {
+			if err := writer.write(streamCtx, batch.Bytes()); err != nil {
 				return
 			}
 		}
@@ -408,9 +365,13 @@ func renderEvent(ev Event) ([]byte, error) {
 	var payload any
 	switch ev.Type {
 	case EventStdout, EventStderr:
-		payload = map[string]string{"data": string(ev.Data)}
+		payload = struct {
+			Data string `json:"data"`
+		}{string(ev.Data)}
 	case EventTruncated:
-		payload = map[string]int{"limit_bytes": ev.LimitBytes}
+		payload = struct {
+			Limit int `json:"limit_bytes"`
+		}{ev.LimitBytes}
 	case EventComplete:
 		payload = ev.Execution
 	default:
@@ -420,7 +381,14 @@ func renderEvent(ev Event) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("daemon: encode %s event: %w", ev.Type, err)
 	}
-	return fmt.Appendf(nil, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, data), nil
+	line := make([]byte, 0, len(data)+len(ev.Type)+42)
+	line = append(line, "id: "...)
+	line = strconv.AppendUint(line, ev.ID, 10)
+	line = append(line, "\nevent: "...)
+	line = append(line, ev.Type...)
+	line = append(line, "\ndata: "...)
+	line = append(line, data...)
+	return append(line, '\n', '\n'), nil
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {

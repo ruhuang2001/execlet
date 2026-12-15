@@ -66,8 +66,12 @@ func (w *responseRecorder) Unwrap() http.ResponseWriter { return w.ResponseWrite
 type flushingResponse struct{ *responseRecorder }
 
 func (w *flushingResponse) Flush() {
+	_ = w.FlushError()
+}
+
+func (w *flushingResponse) FlushError() error {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
-	w.ResponseWriter.(http.Flusher).Flush()
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }

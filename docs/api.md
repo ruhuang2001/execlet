@@ -665,10 +665,12 @@ cleanup with the same owner label is the fallback.
 ## Server behavior
 
 - Listens on `127.0.0.1:8080` by default (`-addr` flag). Refuses to start on a non-loopback address unless `SANDBOX_API_KEY` is set.
+- Bounds each SSE response write to 10 seconds by default (`-sse-write-timeout`). The deadline covers header flushes, event batches and heartbeats, then clears while the stream waits for more data. A failed client write closes that stream without canceling its remote work.
 - Each container is labeled `execlet.owner=<owner>`, where `<owner>` is the `-owner` flag and defaults to the listen address. Without `-state-dir`, startup removes containers carrying its own label; incomplete cleanup refuses admission.
 - An ordinary stop (SIGINT, SIGTERM) ends open event streams, waits for in-flight requests up to 10 seconds, then attempts container removal within a separate ten-second sweep budget. Removal is best effort; runtime failures can leave containers for owner-label cleanup on a later startup.
 - With `-state-dir`, the daemon advertises `execution.durable-output.v1` and persists retained output before publishing its SSE IDs. Replay resumes from the same ID after a crash. A nonzero cursor into an interrupted execution from an older journal without a live log returns 409. With `-recover-running` the daemon also advertises `execution.guest-recovery.v1` and can reconnect to eligible jobs in the same running guest container. An unconfirmed job finishes as `unknown` with incomplete output. See [recovery](operations.md#single-host-restart-recovery).
 - Opt-in `-policy` enforces aggregate reservations and image/network allowlists before creation and verifies kernel limits. Reservations survive unconfirmed removal. Journal failures close readiness and create/start admission. See [operations](operations.md) for configuration, defaults, storage trust and recovery/network limitations.
+- `/metrics` reports bounded-cardinality operation latency, cleanup state, active event streams and retained execution-output bytes. With `-state-dir`, it also reports Journal lock wait and sync latency, plus reaper pass duration and scheduling delay. These samples do not include sandbox, execution, or filesystem identifiers.
 
 ## Implementation references
 

@@ -4,7 +4,7 @@
 
 - macOS or Linux, Go 1.27+, and Make. Windows and WSL2 are not supported.
 - For runtime checks: Docker CLI, a reachable Docker Unix socket, and curl.
-- For SDK and full coverage checks: Node 22+ and Python 3.10+. CI uses Python
+- For SDK and end-to-end checks: Node 22+ and Python 3.10+. CI uses Python
   3.10 and 3.15; select a suitable local interpreter with `PYTHON`. Scripts
   that call `python3` directly also require that executable on `PATH`.
 - Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for Python builds, installs, and virtual environments. Without it the scripts use stdlib `venv` and pip; `make python-build` then also needs `build` installed in the selected interpreter.
@@ -123,30 +123,16 @@ reference does not require an E2B Cloud account or key.
 
 Run `make comment-lint` locally; use `COMMENT_BASE=<revision>` to select another base.
 
-### Coverage and CI
+### CI and local reproduction
 
-~~~sh
-PYTHON=python3.15 E2E_COVERAGE=1 bash scripts/e2e.sh artifacts/e2e
-mkdir -p artifacts/cov-unit artifacts/operations-coverage artifacts/combined-e2e-coverage
-go test -race -covermode=atomic -coverpkg=./... ./... -args -test.gocoverdir="$PWD/artifacts/cov-unit"
-go build -cover -covermode=atomic -coverpkg=./... -o bin/execletd-coverage ./cmd/execletd
-GOCOVERDIR="$PWD/artifacts/operations-coverage" python3 scripts/e2e-operations.py \
-  --server bin/execletd-coverage --image "$SANDBOX_E2B_IMAGE" --out artifacts/operations
-go tool covdata merge -i=artifacts/e2e/coverage,artifacts/operations-coverage -o=artifacts/combined-e2e-coverage
-bash scripts/coverage.sh artifacts/cov-unit artifacts/combined-e2e-coverage 70
-~~~
+The [CI workflow](.github/workflows/ci.yml) checks observable behavior,
+race detection and resource cleanup without a coverage threshold. Run
+`make verify-docker` for the core, stdin, file, archive and observability
+scenarios. The file suite reuses the stdin binaries with a fresh daemon.
 
-With coverage enabled, the primary E2E script also runs instrumented file,
-archive and memory-HTTP probes into the same covdata directory. Operations
-acceptance adds the policy/recovery paths through an instrumented daemon. Set
-`SANDBOX_E2B_IMAGE` to the local image digest prepared by the E2B harness. The current
-70% gate counts covered profile blocks; it is not the statement-weighted
-percentage shown by `go tool cover -func`. Do not compare those metrics as if
-they were interchangeable.
-
-The `coverage` job merges profiles from `test`, `e2e`, the operations suite in
-`e2b-compatibility`, `feature-e2e` and `runtime-e2e`. The
-[CI workflow](.github/workflows/ci.yml) defines the complete job matrix.
+To reproduce one feature job, run `make lifecycle-e2e`, `make storage-e2e`,
+`make mcp-e2e` or `make guest-e2e`. `make feature-e2e` runs all four.
+CI also runs `make goleak-e2e` and `make browser-e2e` on the guest runner.
 The build job checks release snapshots, including offline MCP acceptance.
 [Versioning](docs/versioning.md) covers tagged releases.
 

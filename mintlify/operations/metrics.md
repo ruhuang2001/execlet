@@ -79,8 +79,8 @@ round in `short-latency.json`.
 <Warning>
 These are **client-observed** times, not pure Docker exec time, and they do not
 measure cold image pulls. A single warm run is not a benchmark. Compare
-repeated runs on the same hardware, with the same image, on an idle host —
-coverage-instrumented CI builds are a semantics check, not a latency threshold.
+repeated runs on the same hardware, with the same image, on an idle host.
+CI checks behavior and cleanup without enforcing a latency threshold.
 </Warning>
 
 ### Single-host soak

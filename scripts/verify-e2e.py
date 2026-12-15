@@ -110,13 +110,8 @@ def main():
             started = time.monotonic()
             results[target] = {"command": command, "log": log.name, "status": "running"}
             save()
-            env = os.environ.copy()
-            if target == "feature-e2e" and env.get("E2E_COVERAGE") == "1":
-                cov = out / "feature-coverage"
-                cov.mkdir()
-                env.update(GOCOVERDIR=str(cov), GOFLAGS="-cover -covermode=atomic -coverpkg=./...")
             with log.open("w") as output:
-                proc = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, env=env)
+                proc = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT)
             results[target].update(
                 seconds=round(time.monotonic() - started, 2),
                 exit_code=proc.returncode,

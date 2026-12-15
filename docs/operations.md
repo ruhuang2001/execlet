@@ -359,9 +359,9 @@ adding percentiles. These are client-observed times, not pure Docker exec time.
 
 Keep `environment.json` (image ID, source HEAD, server checksum, Docker and
 Python versions), `policy.json`, the raw rounds and `cleanup.json` together.
-Use the same build flags and an idle host for comparisons: CI uses coverage
-instrumentation and its small sample is a semantics/cleanup check, not a
-latency threshold. Neither workload measures cold pulls or pool hits.
+Use the same build flags and an idle host for comparisons. CI uses a small
+sample to check behavior and cleanup without enforcing a latency threshold.
+Neither workload measures cold pulls or pool hits.
 
 ### Single-host soak
 

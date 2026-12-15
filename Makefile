@@ -111,10 +111,10 @@ guest-test:
 verify-host: static-checks lint vet race build
 	go -C scripts/goleak-e2e vet ./...
 
-verify-docker: build
+verify-docker:
 	bash scripts/e2e.sh "$(ARTIFACTS)/e2e"
-	@if [ "$${E2E_COVERAGE:-0}" != 1 ]; then bash scripts/e2e-files.sh "$(ARTIFACTS)/files-e2e"; fi
 	bash scripts/e2e-stdin.sh "$(ARTIFACTS)/stdin-e2e"
+	bash scripts/e2e-files.sh "$(ARTIFACTS)/files-e2e" "$(ARTIFACTS)/stdin-e2e"
 	bash scripts/e2e-observability.sh "$(ARTIFACTS)/observability-e2e"
 
 verify-sdk: build

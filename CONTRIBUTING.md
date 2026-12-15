@@ -15,7 +15,47 @@ for Docker socket selection and running the service.
 
 ## Checks
 
-Run commands from the repository root. For runtime checks, use fresh artifact directories.
+Run commands from the repository root. Use fresh artifact directories for
+runtime checks. `make check` runs the fast CI checks, including the existing
+comment and Go lint rules. `make verify` adds vet, race detection, Linux
+guest tests, a Docker leak check, CLI and HTTP acceptance, restart recovery,
+the full feature suite and both installed SDK suites. It writes individual
+logs and a `verify.json` report under `artifacts/verify-<timestamp>/`.
+Pass `ARTIFACTS=artifacts/my-run` to select an unused directory.
+
+Use Go 1.27, golangci-lint 2.15.0, Python 3.11+ and Node 22.19+ for the
+combined checks. Python 3.10 is still supported by the installed SDK.
+Prepare `alpine:3.20`, `alpine:3.21` and `python:3.12-alpine` in the local
+engine. Allow registry access for the pinned CLI Python image, image
+fixtures and platform checks. Set `SANDBOX_E2B_IMAGE` to the immutable
+non-root fixture ID to include the private stdin backend case.
+Missing Docker prevents the required suites from running. The optional
+privileged Linux checks report `not_run` and a reason where the prerequisites
+below are absent. Inspect the report before claiming runtime coverage.
+
+### Quality tools
+
+| Command | Scope | Example failure |
+| --- | --- | --- |
+| `make shell-check actionlint` | ShellCheck 0.11.0 and shfmt 3.15.0 for changed and new shell scripts, actionlint 1.7.12 for workflows | Unquoted expansion, formatting drift or an invalid Actions expression |
+| `make python-quality` | Pinned Ruff and Pyright in `scripts/quality-tools/requirements.txt` | An inconsistent overload or unsorted SDK import |
+| `make typescript` | Locked ESLint and TypeScript, strict source and consumer checks, API Extractor reports for both entry points | Invalid declarations or an incompatible consumer call |
+| `make api-compatibility` | Pinned oasdiff, apidiff, API Extractor and Python public signatures and example imports | A removed field or a narrowed request parameter |
+| `make goleak-e2e` | Docker, Go SDK, stream closure, cancellation, durable restart and both reapers | A worker survives daemon shutdown or the control goroutine goes undetected |
+| `make fuzz FUZZTIME=5m` | Go SSE reader, Docker frame decoder and archive parser | Parser failure, with failing inputs preserved in `artifacts/fuzz` |
+| `make soak-extended` | Five minutes, eight workers and a restart using the MCP image | Incomplete round or unconfirmed container cleanup |
+
+The [tool installer](scripts/install-quality-tools.sh) pins Go tools and
+checks downloaded ShellCheck archives. Set `CHECK_BASE` for a custom shell
+diff and `COMMENT_BASE` for the comment ratchet. With a full checkout,
+the compatibility check selects the latest reachable release before HEAD.
+Override with `API_BASELINE=<revision>`. A first local repository without
+tags or remotes records an initial baseline. Shallow history, a missing
+expected tag or a failed export fails the comparison. Each language has a
+negative control in the compatibility report directory. See
+[versioning](docs/versioning.md#compatibility-notes-for-010) for reviewed
+differences and [performance checks](docs/testing/performance.md) for
+benchmark, profile and Docker measurement commands.
 
 ~~~sh
 make race
@@ -30,6 +70,10 @@ make typescript
 | Files, archives, three SDKs and CLI | `PYTHON=python3.15 bash scripts/e2e-files.sh artifacts/files-e2e` | Metadata, archive validation, SDK outputs, source and cleanup |
 | One-shot stdin | `bash scripts/e2e-stdin.sh artifacts/stdin-e2e` | Go/raw HTTP/CLI limits, exact bytes, privacy and cleanup |
 | Request IDs and readiness | `bash scripts/e2e-observability.sh artifacts/observability-e2e` | Real Docker fault-proxy responses, logs and SSE |
+| Lifetime deadlines | `make lifetime-e2e` | Real Docker pause and resume, a held reaper, PATCH at expiry and persisted state across restart |
+| History pruning | `make retention-e2e` | Busy sandbox, later timeouts, retry reservations and oldest-first cleanup |
+| Shared journal | `make journal-e2e` | Append and checkpoint workloads, lock and sync timings, output validation and cleanup |
+| SSE write deadlines and replay | `make sse-e2e` | Slow readers, slot release, live PTY output after idle, cursor replay, shutdown and `artifacts/sse-write-deadline/acceptance.json` |
 | Python SDK | `PYTHON=python3.15 bash scripts/e2e-python.sh artifacts/python-e2e` | Installed wheel and real Docker fault scenarios |
 | TypeScript SDK | `bash scripts/e2e-typescript.sh artifacts/typescript-e2e` | Types, browser bundle, installed tarball and Docker scenarios |
 | E2B adapter subset | `PYTHON=python3.15 bash scripts/e2b-compatibility/installed.sh artifacts/e2b-installed "$SANDBOX_E2B_IMAGE" --profile background` | Installed wheel/tarball without E2B runtime, 40 cases per language, reference comparison and cleanup |

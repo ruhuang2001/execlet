@@ -175,8 +175,8 @@ class Daemon:
         finally:
             conn.close()
 
-    def gauges(self):
-        status, body = self.request("/metrics")
+    def gauges(self, *, timeout=10):
+        status, body = self.request("/metrics", timeout=timeout)
         if status != 200:
             raise RuntimeError(f"metrics returned {status}")
         values = dict(line.split() for line in body.splitlines()
@@ -201,8 +201,8 @@ class Daemon:
             time.sleep(0.2)
 
 
-def request(daemon, method, path, body=None, *, expected=200, with_status=False):
-    conn = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=30)
+def request(daemon, method, path, body=None, *, expected=200, with_status=False, timeout=30):
+    conn = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=timeout)
     headers = {"Authorization": "Bearer " + daemon.api_key}
     if isinstance(body, bytes):
         headers["Content-Type"] = "application/octet-stream"
@@ -225,9 +225,11 @@ def request(daemon, method, path, body=None, *, expected=200, with_status=False)
 def wait_for(daemon, path, predicate, timeout=15, interval=0.05):
     deadline = time.monotonic() + timeout
     latest = None
-    while time.monotonic() < deadline:
-        latest = request(daemon, "GET", path)
+    while (remaining := deadline - time.monotonic()) > 0:
+        latest = request(daemon, "GET", path, timeout=min(30, remaining))
+        if time.monotonic() >= deadline:
+            break
         if predicate(latest):
             return latest
-        time.sleep(interval)
+        time.sleep(min(interval, max(0, deadline - time.monotonic())))
     raise TimeoutError((path, str(latest)[:500]))

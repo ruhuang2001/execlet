@@ -159,6 +159,13 @@ func run(socket, image string, result *evidence) (err error) {
 			if _, err := client.CancelExecution(ctx, sb.ID, ex.ID); err != nil {
 				return err
 			}
+			completed, err := client.ObserveExecution(ctx, sb.ID, ex.ID)
+			if err != nil {
+				return fmt.Errorf("observe cancellation before teardown: %w", err)
+			}
+			if completed.State != "completed" || completed.TerminationReason == nil || *completed.TerminationReason != sdk.ReasonCanceled {
+				return fmt.Errorf("expected cancellation before teardown, got %+v", completed)
+			}
 			result.Checks = append(result.Checks, "HTTP SSE disconnect", "remote cancellation")
 			return nil
 		})

@@ -22,6 +22,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "e2b-compatibility"))
 from local import DockerFault
 
 
+def wait_cleanup_confirmed(daemon):
+    deadline = time.monotonic() + 8
+    pending = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        pending = daemon.gauges(timeout=remaining)["cleanup_pending"]
+        if pending == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    assert pending == 0 and time.monotonic() < deadline, f"cleanup_pending={pending} at deadline"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True)
@@ -75,11 +86,8 @@ def main():
                     assert daemon.gauges()["cleanup_pending"] == 1
                 finally:
                     proxy.fail_remove = False
-                deadline = time.monotonic() + 8
-                while daemon.gauges()["cleanup_pending"] and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                wait_cleanup_confirmed(daemon)
                 assert not daemon.owned(pending["id"])
-                assert daemon.gauges()["cleanup_pending"] == 0
                 retained.append(pending["id"])
                 for _ in range(63):
                     path, sandbox = create()
@@ -157,7 +165,7 @@ def main():
                 finally:
                     proxy.fail_remove = False
                 daemon.require_empty()
-                assert daemon.gauges()["cleanup_pending"] == 0
+                wait_cleanup_confirmed(daemon)
                 result["remaining_owned_containers"] = daemon.owned()
         finally:
             proxy.fail_remove = False

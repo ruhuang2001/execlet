@@ -1,0 +1,34 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - '*'
+  - package-ecosystem: gomod
+    directories: ["/", "/sandbox-agent", "/scripts/goleak-e2e"]
+    schedule:
+      interval: weekly
+    groups:
+      go-modules:
+        patterns:
+          - '*'
+  - package-ecosystem: npm
+    directories: ["/sandbox-ts", "/scripts/e2b-compatibility"]
+    schedule:
+      interval: weekly
+    groups:
+      typescript-sdk:
+        patterns:
+          - '*'
+  - package-ecosystem: pip
+    directories: ["/sandbox-python", "/scripts/quality-tools", "/scripts/comment-lint", "/scripts/e2b-compatibility"]
+    schedule:
+      interval: weekly
+    groups:
+      python-sdk:
+        patterns:
+          - '*'

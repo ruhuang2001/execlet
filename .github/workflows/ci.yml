@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '47 3 * * *'
   workflow_call:
     inputs:
       ref:
@@ -256,6 +258,10 @@ jobs:
   lint:
     needs: profile
     runs-on: ubuntu-latest
+    env:
+      PYTHON: python
+      COMMENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      HISTORICAL_REF: ${{ inputs.ref }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -275,33 +281,48 @@ jobs:
         if: needs.profile.outputs.guest == 'true'
         with:
           version: ${{ env.EXECLET_UV_VERSION }}
-      - name: enforce the comment ratchet
-        if: needs.profile.outputs.guest == 'true'
-        env:
-          COMMENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HISTORICAL_REF: ${{ inputs.ref }}
-        run: |
-          if [ -n "$HISTORICAL_REF" ]; then COMMENT_BASE=$(git rev-parse HEAD^); fi
-          if [ -n "$COMMENT_BASE" ] && ! git cat-file -e "$COMMENT_BASE^{commit}"; then
-            git fetch --no-tags --depth=1 origin "$COMMENT_BASE"
-          fi
-          make PYTHON=python comment-lint comment-lint-e2e
-      - name: verify the Mintlify OpenAPI copy
-        if: needs.profile.outputs.legacy_tag == ''
-        run: python3 scripts/sync-docs-openapi.py --check
-      - uses: actions/upload-artifact@v4
-        if: needs.profile.outputs.guest == 'true'
-        with:
-          name: comment-lint-e2e
-          path: artifacts/comment-lint/e2e.json
-          if-no-files-found: error
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/setup-node@v4
+        if: needs.profile.outputs.guest == 'true'
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: sandbox-ts/package-lock.json
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15.0
+      - name: resolve the diff base and run the applicable static checks
+        if: needs.profile.outputs.guest == 'true'
+        run: |
+          if [ -n "$HISTORICAL_REF" ] || [ -z "$COMMENT_BASE" ] || [[ "$COMMENT_BASE" =~ ^0+$ ]]; then
+            COMMENT_BASE=$(git rev-parse HEAD^)
+          fi
+          if ! git cat-file -e "$COMMENT_BASE^{commit}"; then
+            git fetch --no-tags --depth=1 origin "$COMMENT_BASE"
+          fi
+          export COMMENT_BASE CHECK_BASE="$COMMENT_BASE"
+          if [ -n "$HISTORICAL_REF" ] && [ ! -f scripts/check-api-compatibility.py ]; then
+            make comment-lint comment-lint-e2e
+            if [ -f scripts/sync-docs-openapi.py ]; then make docs-check; fi
+          else
+            make check
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.profile.outputs.guest == 'true'
+        with:
+          name: comment-lint-e2e
+          path: artifacts/comment-lint/e2e.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.profile.outputs.legacy_tag == '' && hashFiles('scripts/check-api-compatibility.py') != ''
+        with:
+          name: compatibility-reports
+          path: artifacts/compatibility/
+          if-no-files-found: error
+          retention-days: 7
       - name: vet
         run: go vet ./...
 
@@ -326,6 +347,65 @@ jobs:
           if-no-files-found: error
           path: ${{ runner.temp }}/cov-unit
           retention-days: 3
+
+  fuzz:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CI_SOURCE }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: run bounded parsers and SSE fuzz targets
+        run: make fuzz
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scheduled-fuzz
+          path: |
+            artifacts/fuzz/
+            sandbox-go/testdata/fuzz/
+            internal/dockerapi/testdata/fuzz/
+            internal/filearchive/testdata/fuzz/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  benchmarks:
+    needs: profile
+    if: needs.profile.outputs.legacy_tag == '' && inputs.ref == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CI_SOURCE }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: collect comparable samples without a latency threshold
+        env:
+          GOMAXPROCS: '2'
+          BENCH_COUNT: '3'
+          BENCHTIME: 250ms
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [[ "$BASE" =~ ^0+$ ]]; then BASE=$(git rev-parse HEAD^); fi
+          make bench-reference BENCH_REF="$BASE" BENCH_LABEL=before
+          make bench BENCH_LABEL=after
+          make bench-compare
+        continue-on-error: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-reports
+          path: artifacts/bench/
+          retention-days: 7
 
   build:
     needs: profile
@@ -411,6 +491,7 @@ jobs:
           MCP_IMAGE=$(jq -er '.image' dist/mcp-python.json)
           export MCP_IMAGE SERVER="$release/execletd" CLI="$release/execletctl" MCP_EXAMPLES="$release/examples/mcp"
           make pilot soak
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then make soak-extended; fi
           python3 -B scripts/test-host-acceptance.py -v
       - name: no acceptance containers remain on the disposable runner
         if: always() && needs.profile.outputs.legacy_tag == '' && (inputs.ref == '' || hashFiles('scripts/release-preflight.py') != '')
@@ -497,6 +578,9 @@ jobs:
           mkdir -p artifacts/feature-coverage
           export GOCOVERDIR="$PWD/artifacts/feature-coverage"
           GOFLAGS='-cover -covermode=atomic -coverpkg=./...' make feature-e2e
+      - name: Linux guest and Docker goroutine cleanup
+        if: needs.profile.outputs.legacy_tag == '' && (inputs.ref == '' || hashFiles('scripts/goleak-e2e/main.go') != '')
+        run: make guest-test goleak-e2e
       - name: render and retrieve an offline Chromium screenshot
         if: needs.profile.outputs.legacy_tag == ''
         run: make browser-e2e

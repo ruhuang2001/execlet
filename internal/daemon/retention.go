@@ -9,51 +9,62 @@ func (s *Sandboxes) prune() {
 
 func (s *Sandboxes) pruneKilled() {
 	order := s.sandboxesInCreationOrder()
-
-	killed := 0
+	candidates := order[:0]
+	knownKilled := 0
+	uncertain := false
 	for _, sb := range order {
-		if sb.isKilled() {
-			killed++
+		if !sb.mu.TryLock() {
+			uncertain = true
+			continue
 		}
+		if sb.state == StateKilled && !sb.forgotten && len(sb.running) == 0 {
+			knownKilled++
+			if !uncertain {
+				candidates = append(candidates, sb)
+			}
+		}
+		sb.mu.Unlock()
 	}
-	drop := killed - s.maxRetainedSandboxes
-	if drop <= 0 {
-		return
-	}
-	for _, sb := range order {
-		if drop == 0 {
+	drop := knownKilled - s.maxRetainedSandboxes
+	for _, sb := range candidates {
+		if drop <= 0 || !sb.mu.TryLock() {
 			return
 		}
-		if sb.isKilled() && s.forget(sb) {
+		if sb.forgotten || sb.state != StateKilled || len(sb.running) != 0 {
+			sb.mu.Unlock()
+			return
+		}
+		if !s.retentionProtectedLocked(sb) {
+			if !s.forgetLocked(sb) {
+				sb.mu.Unlock()
+				return
+			}
 			drop--
 		}
+		sb.mu.Unlock()
 	}
 }
 
+func (s *Sandboxes) retentionProtectedLocked(sb *sandbox) bool {
+	s.retryMu.Lock()
+	_, reserved := s.reservationLive[sb.id]
+	s.retryMu.Unlock()
+	return reserved
+}
+
 func (s *Sandboxes) pruneOutput() {
-	order := s.sandboxesInCreationOrder()
-
-	total := 0
-	for _, sb := range order {
-		if sb.mu.TryLock() {
-			total += sb.retainedBytesLocked()
-			sb.mu.Unlock()
-		}
+	limit := int64(s.maxRetainedOutput)
+	if s.metrics.retainedOutput.Load() <= limit {
+		return
 	}
-
-	for _, sb := range order {
-		if total <= s.maxRetainedOutput {
+	for _, sb := range s.sandboxesInCreationOrder() {
+		if s.metrics.retainedOutput.Load() <= limit || !sb.mu.TryLock() {
 			return
 		}
-		if !sb.mu.TryLock() {
-			continue
-		}
-		for total > s.maxRetainedOutput {
-			size, ok := sb.dropOldestLocked()
-			if !ok {
+		for !sb.forgotten && s.metrics.retainedOutput.Load() > limit {
+			if _, ok := sb.dropOldestLocked(); !ok {
 				break
 			}
-			total -= size
 		}
 		sb.mu.Unlock()
 	}
@@ -63,14 +74,6 @@ func (s *Sandboxes) sandboxesInCreationOrder() []*sandbox {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]*sandbox(nil), s.order...)
-}
-
-func (sb *sandbox) retainedBytesLocked() int {
-	total := 0
-	for _, ex := range sb.executions {
-		total += ex.retained()
-	}
-	return total
 }
 
 func (sb *sandbox) oldestDroppable() *execution {
@@ -111,6 +114,9 @@ func (sb *sandbox) dropOldestLocked() (int, bool) {
 		delete(sb.idempotency, ex.key)
 	}
 	freed := ex.retained()
+	if ex.log.metrics != nil {
+		ex.log.metrics.retainedOutput.Add(-int64(freed))
+	}
 	for i, candidate := range sb.executions {
 		if candidate == ex {
 			copy(sb.executions[i:], sb.executions[i+1:])
@@ -120,10 +126,4 @@ func (sb *sandbox) dropOldestLocked() (int, bool) {
 		}
 	}
 	return freed, true
-}
-
-func (sb *sandbox) isKilled() bool {
-	sb.mu.Lock()
-	defer sb.mu.Unlock()
-	return sb.state == StateKilled && len(sb.running) == 0
 }

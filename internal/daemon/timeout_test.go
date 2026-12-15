@@ -184,6 +184,117 @@ func TestLifetimeTimeout(t *testing.T) {
 	})
 }
 
+func TestLifetimeTransitionsAndUpdates(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("idle pause preserves kill lifetime deadline", func(t *testing.T) {
+		h := newHarness(t)
+		sb := h.create(daemon.CreateRequest{
+			TimeoutSeconds:     ptr(60),
+			IdleTimeoutSeconds: ptr(10),
+			IdleTimeoutAction:  ptr(daemon.ActionPause),
+		})
+		deadline := h.clock.Now().Add(60 * time.Second)
+		h.clock.Advance(10 * time.Second)
+		h.s.Reap(ctx)
+		got, err := h.s.Get(sb.ID)
+		wantNoError(t, err)
+		if got.State != daemon.StatePaused || got.ExpiresAt == nil || !got.ExpiresAt.Equal(deadline) {
+			t.Fatalf("after idle pause state=%s expires_at=%v, want paused with %v", got.State, got.ExpiresAt, deadline)
+		}
+		h.clock.Advance(50 * time.Second)
+		h.s.Reap(ctx)
+		got, err = h.s.Get(sb.ID)
+		wantNoError(t, err)
+		if got.State != daemon.StateKilled || got.KillReason == nil || *got.KillReason != daemon.KillTimeout {
+			t.Fatalf("at lifetime deadline state=%s kill_reason=%v, want killed/timeout", got.State, got.KillReason)
+		}
+	})
+
+	t.Run("extended kill deadline survives pause and resume", func(t *testing.T) {
+		h := newHarness(t)
+		sb := h.create(daemon.CreateRequest{TimeoutSeconds: ptr(60)})
+		h.clock.Advance(50 * time.Second)
+		updated, err := h.s.Update(ctx, sb.ID, daemon.UpdateRequest{ExtendSeconds: ptr(30)})
+		wantNoError(t, err)
+		deadline := h.clock.Now().Add(30 * time.Second)
+		if updated.ExpiresAt == nil || !updated.ExpiresAt.Equal(deadline) {
+			t.Fatalf("extended expires_at=%v, want %v", updated.ExpiresAt, deadline)
+		}
+		if _, err := h.s.Pause(ctx, sb.ID); err != nil {
+			t.Fatalf("pause: %v", err)
+		}
+		resumed, err := h.s.Resume(ctx, sb.ID)
+		wantNoError(t, err)
+		if resumed.ExpiresAt == nil || !resumed.ExpiresAt.Equal(deadline) {
+			t.Fatalf("resumed expires_at=%v, want preserved %v", resumed.ExpiresAt, deadline)
+		}
+	})
+
+	t.Run("expired kill deadline rejects update before reap", func(t *testing.T) {
+		h := newHarness(t)
+		sb := h.create(daemon.CreateRequest{TimeoutSeconds: ptr(60)})
+		original := *sb.ExpiresAt
+		h.clock.Advance(61 * time.Second)
+		_, err := h.s.Update(ctx, sb.ID, daemon.UpdateRequest{ExtendSeconds: ptr(30)})
+		wantCode(t, err, daemon.CodeInvalidState)
+		got, err := h.s.Get(sb.ID)
+		wantNoError(t, err)
+		if got.State != daemon.StateRunning || got.ExpiresAt == nil || !got.ExpiresAt.Equal(original) {
+			t.Fatalf("rejected update changed sandbox state=%s expires_at=%v, want original %v", got.State, got.ExpiresAt, original)
+		}
+		h.s.Reap(ctx)
+		got, err = h.s.Get(sb.ID)
+		wantNoError(t, err)
+		if got.State != daemon.StateKilled || got.KillReason == nil || *got.KillReason != daemon.KillTimeout {
+			t.Fatalf("after reap state=%s kill_reason=%v, want killed/timeout", got.State, got.KillReason)
+		}
+	})
+
+	t.Run("deadline boundary rejects update", func(t *testing.T) {
+		h := newHarness(t)
+		sb := h.create(daemon.CreateRequest{TimeoutSeconds: ptr(10)})
+		h.clock.Advance(10 * time.Second)
+		_, err := h.s.Update(ctx, sb.ID, daemon.UpdateRequest{TimeoutSeconds: ptr(100)})
+		wantCode(t, err, daemon.CodeInvalidState)
+	})
+
+	t.Run("paused pause-policy update starts the configured interval on resume", func(t *testing.T) {
+		h := newHarness(t)
+		sb := h.create(daemon.CreateRequest{TimeoutSeconds: ptr(10), TimeoutAction: ptr(daemon.ActionPause)})
+		if _, err := h.s.Pause(ctx, sb.ID); err != nil {
+			t.Fatalf("pause: %v", err)
+		}
+		h.clock.Advance(time.Hour)
+		updated, err := h.s.Update(ctx, sb.ID, daemon.UpdateRequest{TimeoutSeconds: ptr(30)})
+		wantNoError(t, err)
+		if updated.ExpiresAt != nil {
+			t.Fatalf("paused deadline=%v, want null", updated.ExpiresAt)
+		}
+		resumed, err := h.s.Resume(ctx, sb.ID)
+		wantNoError(t, err)
+		wantDeadline := h.clock.Now().Add(30 * time.Second)
+		if resumed.ExpiresAt == nil || !resumed.ExpiresAt.Equal(wantDeadline) {
+			t.Fatalf("resumed expires_at=%v, want %v", resumed.ExpiresAt, wantDeadline)
+		}
+	})
+
+	t.Run("zero replacement removes deadline and zero extension is unchanged", func(t *testing.T) {
+		h := newHarness(t)
+		sb := h.create(daemon.CreateRequest{TimeoutSeconds: ptr(10)})
+		before, err := h.s.Update(ctx, sb.ID, daemon.UpdateRequest{ExtendSeconds: ptr(0)})
+		wantNoError(t, err)
+		if before.ExpiresAt == nil || !before.ExpiresAt.Equal(*sb.ExpiresAt) {
+			t.Fatalf("zero extension changed deadline from %v to %v", sb.ExpiresAt, before.ExpiresAt)
+		}
+		after, err := h.s.Update(ctx, sb.ID, daemon.UpdateRequest{TimeoutSeconds: ptr(0)})
+		wantNoError(t, err)
+		if after.ExpiresAt != nil || after.TimeoutSeconds != 0 {
+			t.Fatalf("zero replacement returned timeout=%d expires_at=%v, want disabled", after.TimeoutSeconds, after.ExpiresAt)
+		}
+	})
+}
+
 func TestExecutionTimeout(t *testing.T) {
 	ctx := context.Background()
 

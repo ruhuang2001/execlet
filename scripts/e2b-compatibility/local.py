@@ -39,6 +39,10 @@ class DockerFault:
         self.hold_image_inspect = False
         self.image_inspect_waiting = threading.Event()
         self.release_image_inspect = threading.Event()
+        self.hold_pause = False
+        self.pause_waiting = threading.Event()
+        self.release_pause = threading.Event()
+        self.pause_then_fail = False
         self.reject_create = False
         self.drop_create = False
         self.delay_create = False
@@ -93,6 +97,14 @@ class DockerFault:
                     outer.requests.append(line)
                     hold_inspect = (outer.hold_image_inspect and line.startswith('GET ')
                                     and '/images/' in path and path.endswith('/json'))
+                    hold_pause = (outer.hold_pause and line.startswith('POST ')
+                                  and path.endswith('/pause'))
+                    if hold_pause:
+                        outer.hold_pause = False
+                    pause_then_fail = (outer.pause_then_fail and line.startswith('POST ')
+                                       and path.endswith('/pause'))
+                    if pause_then_fail:
+                        outer.pause_then_fail = False
                     trace_remove = (outer.trace_lost_create_removal and line.startswith('DELETE ')
                                     and path.split('/')[-1] == outer.lost_create_id)
                     create = line.startswith('POST ') and path.endswith('/containers/create')
@@ -125,6 +137,10 @@ class DockerFault:
                     outer.image_inspect_waiting.set()
                     outer.release_image_inspect.wait(30)
                     return
+                if hold_pause:
+                    outer.pause_waiting.set()
+                    if not outer.release_pause.wait(20):
+                        return
                 if delay_create:
                     if disconnect_first:
                         self.request.shutdown(socket.SHUT_RDWR)
@@ -151,10 +167,19 @@ class DockerFault:
                         head = b'\r\n'.join(x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:'))
                         head += b'\r\nConnection: close'
                     upstream.sendall(head + b'\r\n\r\n' + body)
-                    if capture_start or drop_create or delay_create or trace_remove:
+                    if capture_start or drop_create or delay_create or trace_remove or pause_then_fail:
                         response = http.client.HTTPResponse(upstream)
                         response.begin()
                         payload = response.read()
+                        if pause_then_fail:
+                            body = b'{"message":"injected lost pause response"}'
+                            status = response.status if response.status >= 400 else 500
+                            reason = response.reason if response.status >= 400 else 'Injected Pause Error'
+                            lines = ['HTTP/1.1 %d %s' % (status, reason),
+                                     'Content-Type: application/json', 'Content-Length: %d' % len(body),
+                                     'Connection: close', '', '']
+                            self.request.sendall(bytes([13, 10]).join(x.encode() for x in lines) + body)
+                            return
                         if trace_remove:
                             with outer.lock:
                                 outer.remove_responses.append(response.status)
@@ -235,6 +260,7 @@ class DockerFault:
         self.release_start.set()
         self.release_create.set()
         self.release_image_inspect.set()
+        self.release_pause.set()
         self.server.shutdown()
         self.server.server_close()
         Path(self.path).unlink(missing_ok=True)

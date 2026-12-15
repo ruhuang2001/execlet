@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -68,6 +69,10 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		opts, err := recoveredOptions(value)
 		if err != nil {
 			return errors.New("invalid recovered sandbox options")
+		}
+		if v.TimeoutSeconds != opts.timeoutSeconds || v.IdleTimeoutSeconds != opts.idleTimeoutSeconds {
+			slog.WarnContext(ctx, "capped legacy sandbox durations", "sandbox_id", v.ID,
+				"timeout_seconds", v.TimeoutSeconds, "idle_timeout_seconds", v.IdleTimeoutSeconds)
 		}
 		sb := &sandbox{id: v.ID, agentMode: v.AgentMode, protected: v.Protected, container: value.Container, opts: opts, createdAt: v.CreatedAt, state: v.State, killReason: v.KillReason, expiresAt: v.ExpiresAt, lastActivity: value.LastActivity, running: map[string]*execution{}, idempotency: map[string]*execution{}}
 		unsafe := (value.HasTerminals && len(value.TerminalIDs) == 0) || v.Network == NetworkFiltered || sb.state == StatePending || sb.state == StateKilled

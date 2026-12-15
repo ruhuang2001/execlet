@@ -351,15 +351,15 @@ jobs:
           retention-days: 7
       - name: vet
         run: go vet ./...
-      - name: test guest and vet both Linux architectures
+      - name: vet the guest on both Linux architectures
         if: needs.profile.outputs.guest == 'true'
         run: |
-          go -C sandbox-agent test -count=1 ./...
           for arch in amd64 arm64; do
             GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go -C sandbox-agent vet ./...
           done
 
   test:
+    needs: profile
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -369,8 +369,20 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - *guest-agents
       - name: unit and contract tests with race detection
         run: go test -race -count=1 ./...
+      - name: test the Linux guest
+        if: needs.profile.outputs.guest == 'true'
+        run: go -C sandbox-agent test -count=1 ./...
+      - name: build every command and the example
+        env:
+          PREFIX: ${{ needs.profile.outputs.legacy_tag && 'sandbox' || 'execlet' }}
+        run: |
+          go build -o "$RUNNER_TEMP/commands/" ./...
+          for binary in "${PREFIX}d" "${PREFIX}ctl" demo; do
+            test -x "$RUNNER_TEMP/commands/$binary"
+          done
 
   fuzz:
     if: github.event_name == 'schedule'
@@ -443,16 +455,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache-dependency-path: |
+            go.sum
+            .goreleaser.yaml
       - *guest-agents
-      - name: build every command and the example
-        env:
-          PREFIX: ${{ needs.profile.outputs.legacy_tag && 'sandbox' || 'execlet' }}
-        run: |
-          go build ./...
-          go build -o /dev/null "./cmd/${PREFIX}d"
-          go build -o /dev/null "./cmd/${PREFIX}ctl"
-          go build -o /dev/null ./examples/agent-tool/cmd/demo
       - name: verify installer selection and checksums
         if: needs.profile.outputs.legacy_tag == ''
         run: python3 scripts/test-install.py -v
@@ -494,7 +500,7 @@ jobs:
       - name: exercise offline MCP repair from the release archive
         if: needs.profile.outputs.legacy_tag == ''
         run: |
-          go build -o "$RUNNER_TEMP/mcp-client" ./cmd/execletctl/testdata/mcp-client
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/mcp-client" ./cmd/execletctl/testdata/mcp-client
           repair=(python3 scripts/e2e-mcp-workflow.py dist/*_linux_amd64.tar.gz "$RUNNER_TEMP/mcp-client" --runs 1)
           "${repair[@]}" --go --out dist/mcp-go.json &
           go_pid=$!
@@ -507,12 +513,11 @@ jobs:
         env:
           ARTIFACTS: dist/acceptance
         run: |
-          make release-preflight
           release=$(mktemp -d "$RUNNER_TEMP/execlet-release.XXXXXXXX")
           tar -xzf dist/*_linux_amd64.tar.gz -C "$release"
           MCP_IMAGE=$(jq -er '.image' dist/mcp-python.json)
           export MCP_IMAGE SERVER="$release/execletd" CLI="$release/execletctl" MCP_EXAMPLES="$release/examples/mcp"
-          make pilot soak
+          make -j3 release-preflight pilot soak
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then make soak-extended; fi
           python3 -B scripts/test-host-acceptance.py -v
       - *no-containers
@@ -520,7 +525,12 @@ jobs:
         if: always()
         with:
           name: release-snapshot
-          path: dist/
+          path: |
+            dist/*.tar.gz
+            dist/*.txt
+            dist/*.json
+            dist/*.log
+            dist/acceptance/
           retention-days: 3
 
   e2e:

@@ -208,6 +208,18 @@ def typescript(old, out, temp):
     run("node", checker, original, narrowed, expect_failure=True, log=log)
     if "changed Client.getSandbox" not in log.read_text():
         raise ValueError("TypeScript checker missed a narrowed SDK parameter")
+    original = out / "execlet-e2b.after.md"
+    overloaded = temp / "overloaded.md"
+    wait = "wait(): Promise<CommandResult>;"
+    overloaded.write_text(
+        original.read_text().replace(
+            wait, wait + "\n    wait(options: { raw: true }): Promise<Uint8Array>;", 1
+        )
+    )
+    log = out / "typescript-overload-control.txt"
+    run("node", checker, original, overloaded, expect_failure=True, log=log)
+    if "Added required interface signature CommandHandle.wait" not in log.read_text():
+        raise ValueError("TypeScript checker missed a required overload")
 
 
 def main():

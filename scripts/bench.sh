@@ -31,10 +31,21 @@ if [ -n "$reference" ]; then
   done
 fi
 cd "$source_dir"
+temp_root=${GOTMPDIR:-${TMPDIR:-/tmp}}
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  sha256=(shasum -a 256)
+else
+  echo "required checksum tool not found: sha256sum or shasum" >&2
+  exit 1
+fi
+harness_hash=$(cat "${harness[@]}" | "${sha256[@]}" | awk '{print $1}')
+source_hash=$(find cmd internal -type f -name '*.go' -print | LC_ALL=C sort | xargs "${sha256[@]}" | "${sha256[@]}" | awk '{print $1}')
 {
   printf 'label=%s\ncommit=%s\ndate_utc=%s\n' "$label" "$revision" "$(date -u +%FT%TZ)"
-  printf 'harness_sha256=%s\n' "$(cat "${harness[@]}" | shasum -a 256 | awk '{print $1}')"
-  printf 'source_sha256=%s\n' "$(find cmd internal -type f -name '*.go' -print | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')"
+  printf 'harness_sha256=%s\n' "$harness_hash"
+  printf 'source_sha256=%s\n' "$source_hash"
   printf 'go_version=%s\ngomaxprocs=%s\n' "$(go version)" "${GOMAXPROCS:-auto}"
   printf 'go_flags=%s\n' "$(go env GOFLAGS)"
   printf 'benchmark_pattern=%s\ncount=%s\nbenchtime=%s\n' "$pattern" "$count" "$duration"
@@ -42,19 +53,23 @@ cd "$source_dir"
   printf 'host=%s\n' "$(uname -srm)"
   if [ "$(uname -s)" = Darwin ]; then
     printf 'cpu=%s\n' "$(sysctl -n machdep.cpu.brand_string)"
-    device=$(df -P "${TMPDIR:-/tmp}" | awk 'NR == 2 {print $1}')
-    mount | awk -v device="$device" '$1 == device {split($0, fields, "[(,]"); print "temporary_filesystem=" fields[2]}'
+    device=$(df -P "$temp_root" | awk 'NR == 2 {print $1}')
+    mount | awk -v device="$device" '$1 == device {split($0, fields, "[(,]"); fs=fields[2]} END {if (!fs) exit 1; print "temporary_filesystem=" fs}'
   else
     printf 'cpu=%s\n' "$(grep -m 1 -E 'model name|Hardware' /proc/cpuinfo || uname -m)"
-    stat -f -c 'temporary_filesystem=%T' "${TMPDIR:-/tmp}"
+    stat -f -c 'temporary_filesystem=%T' "$temp_root"
   fi
-  df -h "${TMPDIR:-/tmp}"
+  df -h "$temp_root"
 } >"$out/$label.meta.txt"
 
-go test -p 1 -timeout 1h ./internal/daemon ./cmd/execletctl -run '^$' \
+TMPDIR="$temp_root" go test -p 1 -timeout 1h ./internal/daemon ./cmd/execletctl -run '^$' \
   -bench "$pattern" -benchmem -benchtime="$duration" -count="$count" |
   tee "$out/$label.txt"
 grep -q '^Benchmark' "$out/$label.txt" || {
   echo "no benchmarks selected" >&2; exit 1
 }
-awk '/^Benchmark/ {sub(/^.*-/, "", $1); print "effective_gomaxprocs=" $1; exit}' "$out/$label.txt" >>"$out/$label.meta.txt"
+awk '/^Benchmark/ {
+  procs = match($1, /-[0-9]+$/) ? substr($1, RSTART + 1) : 1
+  print "effective_gomaxprocs=" procs
+  exit
+}' "$out/$label.txt" >>"$out/$label.meta.txt"

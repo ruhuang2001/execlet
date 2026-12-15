@@ -46,8 +46,18 @@ if ! [ -x "$tool_bin/shellcheck" ] || ! "$tool_bin/shellcheck" --version | grep 
   curl --fail --location --retry 5 --retry-all-errors --retry-delay 2 --silent --show-error \
     "https://github.com/koalaman/shellcheck/releases/download/$version/$archive" \
     --output "$download_dir/shellcheck.tar.xz"
-  printf '%s  %s\n' "$checksum" "$download_dir/shellcheck.tar.xz" |
-    shasum -a 256 --check --status
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum <"$download_dir/shellcheck.tar.xz")
+  elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 <"$download_dir/shellcheck.tar.xz")
+  else
+    echo "required checksum tool not found: sha256sum or shasum" >&2
+    exit 1
+  fi
+  if [ "${actual%% *}" != "$checksum" ]; then
+    echo "checksum mismatch for $archive" >&2
+    exit 1
+  fi
   tar -xJf "$download_dir/shellcheck.tar.xz" -C "$download_dir"
   install "$download_dir/shellcheck-$version/shellcheck" "$tool_bin/shellcheck"
 fi

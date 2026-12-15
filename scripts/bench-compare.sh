@@ -10,15 +10,26 @@ for label in "$before" "$after"; do
     echo "expected a simple label" >&2
     exit 2
   fi
-  if [ ! -s "$root/$label.meta.txt" ] || ! grep -q '^effective_gomaxprocs=' "$root/$label.meta.txt"; then
-    echo "missing or incomplete run metadata: $label" >&2
-    exit 1
-  fi
   grep -q '^Benchmark' "$root/$label.txt" || {
     echo "no results for $label" >&2; exit 1
   }
   awk '/^pkg: / {pkg=$2} /^Benchmark/ {print pkg, $1}' "$root/$label.txt" | LC_ALL=C sort >"$root/$label.cases"
-  grep -E '^(harness_sha256|go_version|effective_gomaxprocs|count|benchtime|temporary_filesystem|persistence_mode|go_flags|host|cpu)=' "$root/$label.meta.txt" >>"$root/$label.cases"
+  awk -F= '
+    BEGIN {
+      n = split("harness_sha256 go_version effective_gomaxprocs count benchtime temporary_filesystem persistence_mode go_flags host cpu", keys, " ")
+    }
+    NF >= 2 { seen[$1]++; lines[$1] = $0 }
+    END {
+      for (i = 1; i <= n; i++) {
+        key = keys[i]
+        if (seen[key] != 1 || (key != "go_flags" && lines[key] !~ /=[[:space:]]*[^[:space:]]/)) {
+          print "missing or invalid metadata: " key " in " FILENAME > "/dev/stderr"
+          exit 1
+        }
+        print lines[key]
+      }
+    }
+  ' "$root/$label.meta.txt" >>"$root/$label.cases"
 done
 diff -u "$root/$before.cases" "$root/$after.cases" || {
   echo "incomparable benchmark runs" >&2; exit 1

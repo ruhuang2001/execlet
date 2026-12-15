@@ -320,7 +320,21 @@ func (l *eventLog) output() (stdout, stderr string, truncated bool, stdoutOffset
 }
 
 func (l *eventLog) outputLocked() (stdout, stderr string, truncated bool) {
-	for _, ev := range l.events[l.indexed:] {
+	added := l.events[l.indexed:]
+	if l.indexed == 0 && len(added) > 0 {
+		var stdoutBytes, stderrBytes int
+		for _, ev := range added {
+			switch ev.Type {
+			case EventStdout:
+				stdoutBytes += len(ev.Data)
+			case EventStderr:
+				stderrBytes += len(ev.Data)
+			}
+		}
+		l.stdout.Grow(stdoutBytes)
+		l.stderr.Grow(stderrBytes)
+	}
+	for _, ev := range added {
 		switch ev.Type {
 		case EventStdout:
 			l.stdout.Write(ev.Data)

@@ -26,8 +26,8 @@ for label in "$before" "$after"; do
           print "missing or invalid metadata: " key " in " FILENAME > "/dev/stderr"
           exit 1
         }
-        print lines[key]
       }
+      for (i = 1; i <= n; i++) print lines[keys[i]]
     }
   ' "$root/$label.meta.txt" >>"$root/$label.cases"
 done

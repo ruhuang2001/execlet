@@ -54,6 +54,8 @@ func validStateID(id, prefix string) bool {
 
 func recoveredOptions(value storedSandbox) (sandboxOptions, error) {
 	v := value.Sandbox
+	v.TimeoutSeconds = int(min(int64(v.TimeoutSeconds), math.MaxInt64/int64(time.Second)))
+	v.IdleTimeoutSeconds = int(min(int64(v.IdleTimeoutSeconds), math.MaxInt64/int64(time.Second)))
 	return (CreateRequest{Runtime: v.Runtime, Image: &v.Image, MemoryMB: &v.MemoryMB, PidsLimit: &v.PidsLimit, NanoCPUs: &v.NanoCPUs, Network: &v.Network, TimeoutSeconds: &v.TimeoutSeconds, TimeoutAction: &v.TimeoutAction, IdleTimeoutSeconds: &v.IdleTimeoutSeconds, IdleTimeoutAction: &v.IdleTimeoutAction, MaxConcurrentExecutions: &v.MaxConcurrentExecutions, Env: value.Env, Mounts: v.Mounts}).resolve()
 }
 

@@ -26,7 +26,7 @@ func liveClient(t *testing.T) *sandbox.Client {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, err := c.ListSandboxes(ctx); err != nil {
-		t.Skipf("execletd not reachable at %s: %v", domain, err)
+		t.Fatalf("execletd not reachable at %s: %v", domain, err)
 	}
 	return c
 }
@@ -58,9 +58,16 @@ func TestLiveExecStreamsOutput(t *testing.T) {
 	c := liveClient(t)
 	sb := liveSandbox(t, c, "alpine:3.20", 64)
 
-	var events []sandbox.EventType
-	ex, err := c.ExecStream(context.Background(), sb.ID, []string{"sh", "-c", "echo out; echo err >&2"}, func(ev sandbox.Event) error {
-		events = append(events, ev.Type)
+	var stdout, stderr strings.Builder
+	var last sandbox.EventType
+	ex, err := c.ExecStream(t.Context(), sb.ID, []string{"sh", "-c", "echo out; echo err >&2"}, func(ev sandbox.Event) error {
+		last = ev.Type
+		switch ev.Type {
+		case sandbox.EventStdout:
+			stdout.WriteString(ev.Data)
+		case sandbox.EventStderr:
+			stderr.WriteString(ev.Data)
+		}
 		return nil
 	})
 	if err != nil {
@@ -72,8 +79,8 @@ func TestLiveExecStreamsOutput(t *testing.T) {
 	if ex.TerminationReason == nil || *ex.TerminationReason != sandbox.ReasonExited {
 		t.Errorf("reason = %v", ex.TerminationReason)
 	}
-	if len(events) == 0 || events[len(events)-1] != sandbox.EventComplete {
-		t.Errorf("events = %v, want complete last", events)
+	if stdout.String() != ex.Stdout || stderr.String() != ex.Stderr || last != sandbox.EventComplete {
+		t.Errorf("stream stdout=%q stderr=%q last=%s", stdout.String(), stderr.String(), last)
 	}
 }
 
@@ -100,7 +107,7 @@ func TestLiveCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	time.Sleep(300 * time.Millisecond)
+	waitForRunning(t, c, sb.ID, started.ID)
 	canceled, err := c.CancelExecution(context.Background(), sb.ID, started.ID)
 	if err != nil {
 		t.Fatalf("cancel: %v", err)

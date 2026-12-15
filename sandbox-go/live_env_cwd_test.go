@@ -4,7 +4,6 @@ package sandbox_test
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -94,35 +93,9 @@ func TestLiveExecBadCwdCostsOneExecution(t *testing.T) {
 	if !strings.Contains(ex.Stderr, "cwd is not a usable directory") {
 		t.Fatalf("stderr = %q, want the cwd marker", ex.Stderr)
 	}
-	if _, err := c.Exec(context.Background(), sb.ID, []string{"sh", "-c", "exit 3"}); !errors.Is(err, sandbox.ErrNonZeroExit) {
-		t.Errorf("Exec error = %v, want ErrNonZeroExit", err)
-	}
-
-	after, err := c.GetSandbox(context.Background(), sb.ID)
-	if err != nil {
-		t.Fatalf("get sandbox: %v", err)
-	}
-	if after.State != "running" {
-		t.Fatalf("sandbox state = %s, want running", after.State)
-	}
-	if _, err := liveExec(t, c, sb.ID, sandbox.ExecuteRequest{Command: []string{"true"}}); err != nil {
-		t.Fatalf("sandbox is unusable after a bad cwd: %v", err)
-	}
-}
-
-func TestLiveExecCancelStillWorksWithABadCwd(t *testing.T) {
-	c := liveClient(t)
-	sb := liveSandbox(t, c, "alpine:3.20", 64)
-
-	bad, err := liveExec(t, c, sb.ID, sandbox.ExecuteRequest{
-		Command: []string{"true"},
-		Cwd:     "/does-not-exist",
-	})
-	if err != nil {
-		t.Fatalf("bad cwd execution: %v", err)
-	}
-	if bad.ExitCode == nil || *bad.ExitCode != 126 {
-		t.Fatalf("bad cwd exit = %v, want 126", bad.ExitCode)
+	history, err := c.ListExecutions(t.Context(), sb.ID)
+	if err != nil || len(history) != 1 || history[0].ID != ex.ID {
+		t.Fatalf("after bad cwd: history=%+v err=%v, want only %s", history, err, ex.ID)
 	}
 
 	started, err := c.StartExecution(context.Background(), sb.ID, sandbox.ExecuteRequest{

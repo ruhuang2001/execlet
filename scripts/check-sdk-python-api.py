@@ -276,6 +276,8 @@ def exported_surface(sources: dict[str, str], filename: str):
         module_key(path): ast.parse(source, filename=path) for path, source in sources.items()
     }
     module_name = module_key(filename)
+    if module_name not in modules:
+        raise ValueError(f"Missing Python module {module_name} in {filename}")
     module = modules[module_name]
     exports = literal_exports(module, filename)
     surface = {

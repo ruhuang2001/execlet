@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if (($# != 4)); then
+  echo "usage: bench-compare.sh ROOT BEFORE AFTER BENCHSTAT_VERSION" >&2
+  exit 2
+fi
+
+if [[ -z "$1" ]]; then
+  echo "ROOT must be non-empty" >&2
+  exit 2
+fi
+
 root=$1/bench
 before=$2
 after=$3
@@ -16,7 +26,7 @@ for label in "$before" "$after"; do
   awk '/^pkg: / {pkg=$2} /^Benchmark/ {print pkg, $1}' "$root/$label.txt" | LC_ALL=C sort >"$root/$label.cases"
   awk -F= '
     BEGIN {
-      n = split("harness_sha256 go_version effective_gomaxprocs count benchtime temporary_filesystem persistence_mode go_flags host cpu", keys, " ")
+      n = split("harness_sha256 working_tree_dirty go_version effective_gomaxprocs count benchtime temporary_filesystem persistence_mode go_flags host cpu", keys, " ")
     }
     NF >= 2 { seen[$1]++; lines[$1] = $0 }
     END {

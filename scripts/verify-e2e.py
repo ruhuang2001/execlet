@@ -94,8 +94,9 @@ def main():
         elif not reason:
             needed = {
                 "guest-test": ["alpine:3.21"],
-                "verify-docker": ["alpine:3.20", "python:3.12-alpine"],
+                "verify-docker": ["alpine:3.20", "alpine:3.21", "python:3.12-alpine"],
                 "feature-e2e": ["alpine:3.21", "python:3.12-alpine"],
+                "runtime-e2e": ["alpine:3.21", "python:3.12-alpine"],
             }.get(target, ["python:3.12-alpine"])
             missing = [image for image in needed if not images.get(image)]
             if missing:
@@ -110,8 +111,18 @@ def main():
             started = time.monotonic()
             results[target] = {"command": command, "log": log.name, "status": "running"}
             save()
-            with log.open("w") as output:
-                proc = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT)
+            try:
+                with log.open("w") as output:
+                    proc = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT)
+            except BaseException as exc:
+                results[target].update(
+                    seconds=round(time.monotonic() - started, 2),
+                    status="failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                status["status"] = "failed"
+                save()
+                raise
             results[target].update(
                 seconds=round(time.monotonic() - started, 2),
                 exit_code=proc.returncode,

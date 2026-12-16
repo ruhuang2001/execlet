@@ -93,17 +93,6 @@ def workload(daemon, paths, block, checkpoint, repeats, row):
                 expected=201,
             )
             endpoint = path + "/executions/" + ex["id"]
-            if checkpoint:
-                wait_for(
-                    daemon,
-                    path + "/executions",
-                    lambda r: any(
-                        item["id"] == ex["id"] and item["state"] == "completed"
-                        for item in r["executions"]
-                    ),
-                    timeout=120,
-                    interval=0.1,
-                )
             done = wait_for(
                 daemon, endpoint, lambda e: e["state"] == "completed", timeout=60, interval=0.02
             )

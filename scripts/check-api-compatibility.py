@@ -57,7 +57,7 @@ def choose_baseline(requested):
         raise RuntimeError(
             "No local release history. Fetch the release tags or supply API_BASELINE."
         )
-    return "initial", head
+    return "initial", LEGACY
 
 
 def reviewed_openapi(issue, commit):

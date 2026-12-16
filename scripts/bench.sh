@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if (($# < 5 || $# > 6)); then
+  echo "usage: bench.sh ROOT LABEL COUNT PATTERN DURATION [REFERENCE]" >&2
+  exit 2
+fi
+
 repo=$(cd "$(dirname "$0")/.." && pwd)
 root=$1
+if [[ -z "$root" ]]; then
+  echo "ROOT must be non-empty" >&2
+  exit 2
+fi
 label=$2
 count=$3
 pattern=$4
@@ -21,6 +30,10 @@ out=$(cd "$root/bench" && pwd)
 source_dir=$repo
 revision=$(git -C "$repo" rev-parse HEAD)
 harness=(internal/daemon/output_bench_test.go internal/daemon/event_journal_bench_test.go cmd/execletctl/mcp_sync_bench_test.go)
+working_tree_dirty=false
+if [ -n "$(git -C "$repo" status --porcelain=v1 --untracked-files=normal)" ]; then
+  working_tree_dirty=true
+fi
 if [ -n "$reference" ]; then
   revision=$(git -C "$repo" rev-parse --verify --end-of-options "$reference^{commit}")
   source_dir=$(mktemp -d)
@@ -45,7 +58,8 @@ source_hash=$(find cmd internal -type f -name '*.go' -print | LC_ALL=C sort | xa
 {
   printf 'label=%s\ncommit=%s\ndate_utc=%s\n' "$label" "$revision" "$(date -u +%FT%TZ)"
   printf 'harness_sha256=%s\n' "$harness_hash"
-  printf 'source_sha256=%s\n' "$source_hash"
+  printf 'go_sources_sha256=%s\n' "$source_hash"
+  printf 'working_tree_dirty=%s\n' "$working_tree_dirty"
   printf 'go_version=%s\ngomaxprocs=%s\n' "$(go version)" "${GOMAXPROCS:-auto}"
   printf 'go_flags=%s\n' "$(go env GOFLAGS)"
   printf 'benchmark_pattern=%s\ncount=%s\nbenchtime=%s\n' "$pattern" "$count" "$duration"

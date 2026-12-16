@@ -13,6 +13,7 @@ import (
 
 type execFiles struct {
 	containerID, execID string
+	guestJob            string
 	pidPath, stdinDir   string
 	managed             bool
 	signalMu            sync.Mutex
@@ -135,6 +136,17 @@ func (b *Backend) retryFiles(f *execFiles) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var err error
+	if f.guestJob != "" {
+		g := b.guest(f.containerID)
+		if g == nil {
+			return true
+		}
+		if err := g.forgetJob(ctx, f.guestJob, ""); err != nil {
+			return daemon.CodeOf(err) == daemon.CodeNotFound || dockerapi.IsNotFound(err)
+		}
+		f.guestJob = ""
+		f.exited = true
+	}
 	if !f.exited {
 		var inspect dockerapi.ExecInspect
 		inspect, err = b.api.ExecInspect(ctx, f.execID)

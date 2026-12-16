@@ -68,3 +68,37 @@ func TestTerminalOverlapAndForgottenJobs(t *testing.T) {
 		}
 	}
 }
+
+func TestResumeRefreshesForgottenTerminalsBeforeOOMAttribution(t *testing.T) {
+	h := newHarness(t)
+	h.s = daemon.New(forgottenTerminalBackend{Backend: h.be}, daemon.WithClassifierSleep(noSleep))
+	srv := httptest.NewServer(daemon.NewHandler(h.s, "test"))
+	t.Cleanup(srv.Close)
+	http := &handlerHarness{t: t, srv: srv, be: h.be}
+	sb := h.create(daemon.CreateRequest{})
+
+	r := http.do("POST", "/v1/sandboxes/"+sb.ID+"/terminals", []byte(`{}`), nil)
+	if r.Status != 201 {
+		t.Fatalf("open terminal: %s", r.Body)
+	}
+	if _, err := h.s.Pause(t.Context(), sb.ID); err != nil {
+		t.Fatalf("pause sandbox: %v", err)
+	}
+	if _, err := h.s.Resume(t.Context(), sb.ID); err != nil {
+		t.Fatalf("resume sandbox: %v", err)
+	}
+
+	ready := make(chan struct{})
+	h.be.Programs["wait"] = func(context.Context, []string) (string, string, int) {
+		<-ready
+		return "", "", 137
+	}
+	ex, _, err := h.s.StartExecution(t.Context(), sb.ID, daemon.ExecuteRequest{Command: []string{"wait"}})
+	wantNoError(t, err)
+	h.be.SetOOMKills(h.containerOf(sb.ID), 1)
+	close(ready)
+	done := h.waitCompleted(sb.ID, ex.ID)
+	if *done.TerminationReason != daemon.ReasonOOM {
+		t.Fatalf("reason = %s, want oom after refreshing the exited terminal", *done.TerminationReason)
+	}
+}

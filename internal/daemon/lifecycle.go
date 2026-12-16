@@ -127,6 +127,10 @@ func (s *Sandboxes) unpauseLocked(ctx context.Context, sb *sandbox) error {
 		return s.backendFailure(ctx, sb, err)
 	}
 	sb.resumeLifetimeLocked(s.now())
+	if err := s.refreshTerminals(ctx, sb); err != nil {
+		contextLogger(ctx).WarnContext(ctx, "terminal status refresh after resume failed",
+			"sandbox_id", sb.id, "error_code", CodeOf(backendError(err)))
+	}
 	return s.saveSandboxLocked(sb)
 }
 

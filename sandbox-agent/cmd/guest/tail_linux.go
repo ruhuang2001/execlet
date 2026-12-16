@@ -77,18 +77,34 @@ func (t *jobTail) flush() {
 }
 
 func (t *jobTail) append(stderr bool, p []byte) {
+	dropped := t.keepPrefix && t.endOut+t.endErr > int64(t.size)
 	if stderr {
 		t.endErr += int64(len(p))
 	} else {
 		t.endOut += int64(len(p))
 	}
+	if dropped {
+		return
+	}
 	for len(p) > 0 {
 		part := p[:min(len(p), 32<<10)]
 		if t.keepPrefix {
-			if t.size >= 1<<20 || len(t.chunks) >= 4096 {
+			if t.size >= 1<<20 {
 				break
 			}
 			part = part[:min(len(part), 1<<20-t.size)]
+			if n := len(t.chunks); n > 0 {
+				last := &t.chunks[n-1]
+				if last.stderr == stderr && len(last.data)+len(part) <= 32<<10 {
+					last.data = append(last.data, part...)
+					t.size += len(part)
+					p = p[len(part):]
+					continue
+				}
+			}
+			if len(t.chunks) >= 4096 {
+				break
+			}
 		} else if len(part) < len(p) {
 			part = part[:fullRunePrefix(part)]
 		}

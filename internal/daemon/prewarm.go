@@ -77,18 +77,22 @@ type prewarmBatch struct {
 func (b *PolicyBackend) takeReady(ctx context.Context, k prewarmKey) (string, string) {
 	b.mu.Lock()
 	if batch := b.starting[k]; len(b.ready[k]) == 0 && batch != nil && batch.active > 1 {
-		if batch.next == nil {
-			batch.next = make(chan struct{})
+		deadline := time.After(100 * time.Millisecond)
+		for len(b.ready[k]) == 0 && batch.active > 0 {
+			if batch.next == nil {
+				batch.next = make(chan struct{})
+			}
+			next := batch.next
+			b.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", ""
+			case <-deadline:
+				return "", ""
+			case <-next:
+			}
+			b.mu.Lock()
 		}
-		next := batch.next
-		b.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return "", ""
-		case <-time.After(100 * time.Millisecond):
-		case <-next:
-		}
-		b.mu.Lock()
 	}
 	defer b.mu.Unlock()
 	ids := b.ready[k]
@@ -185,7 +189,12 @@ func (b *PolicyBackend) trimPrewarm(ctx context.Context, targets map[prewarmKey]
 		}
 	}
 	b.mu.Unlock()
-	for i, err := range RemoveContainers(ctx, b, excess) {
+	if len(excess) == 0 {
+		return
+	}
+	cleanup, cancel := backendCtx(ctx)
+	defer cancel()
+	for i, err := range RemoveContainers(cleanup, b, excess) {
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			retry(excess[i])
 		}

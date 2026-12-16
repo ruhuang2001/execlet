@@ -92,10 +92,24 @@ func TestStalledPrewarmReleasesReservation(t *testing.T) {
 	})
 }
 
+type stagedPrewarm struct {
+	*policyRuntime
+	verified chan struct{}
+}
+
+func (b *stagedPrewarm) VerifyLimits(ctx context.Context, _ string, _ daemon.ContainerSpec) error {
+	select {
+	case <-b.verified:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func TestPrewarmClaimDuringProvisioning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		image := "sha256:" + strings.Repeat("a", 64)
-		be := &policyRuntime{Backend: membackend.New()}
+		be := &stagedPrewarm{&policyRuntime{Backend: membackend.New()}, make(chan struct{})}
 		limited, err := daemon.NewPolicyBackend(be, daemon.DeploymentPolicy{
 			MaxSandboxes: 2, MemoryMB: 1024, NanoCPUs: 2_000_000_000, Pids: 2048,
 			Images: []string{image}, Networks: []daemon.NetworkMode{daemon.NetworkNone},
@@ -105,28 +119,42 @@ func TestPrewarmClaimDuringProvisioning(t *testing.T) {
 		store := daemon.New(limited)
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
-		release := be.HoldCreate()
-		defer release()
+		defer close(be.verified)
 		go store.Run(ctx)
 		synctest.Wait()
 		req := daemon.CreateRequest{Image: &image}
 		short, cancel := context.WithTimeout(ctx, time.Millisecond)
 		defer cancel()
-		if _, err := store.Create(short, req); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("canceled claim returned %v", err)
+		if _, err := store.Create(short, req); !errors.Is(err, context.DeadlineExceeded) || daemon.CodeOf(err) != daemon.CodeUnavailable {
+			t.Errorf("canceled claim returned %v (%s)", err, daemon.CodeOf(err))
 		}
+		start := time.Now()
 		if _, err := store.Create(ctx, req); daemon.CodeOf(err) != daemon.CodeRateLimited {
 			t.Fatalf("stalled standbys did not retain their quota: %v", err)
 		}
-		time.AfterFunc(time.Millisecond, release)
-		sb, err := store.Create(ctx, req)
-		wantNoError(t, err)
+		if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
+			t.Fatalf("standby wait = %v", elapsed)
+		}
+		claims := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := store.Create(ctx, req)
+				claims <- err
+			}()
+		}
 		synctest.Wait()
-		if len(be.IDs()) != 2 || len(store.List()) != 1 || limited.Usage().Sandboxes != 2 {
+		for range 2 {
+			be.verified <- struct{}{}
+			synctest.Wait()
+			wantNoError(t, <-claims)
+		}
+		if len(be.IDs()) != 2 || len(store.List()) != 2 || limited.Usage().Sandboxes != 2 {
 			t.Fatal("waiting for a standby leaked a claim or created an extra container")
 		}
-		_, err = store.Delete(ctx, sb.ID)
-		wantNoError(t, err)
+		for _, sb := range store.List() {
+			_, err = store.Delete(ctx, sb.ID)
+			wantNoError(t, err)
+		}
 	})
 }
 

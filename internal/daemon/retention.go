@@ -58,8 +58,11 @@ func (s *Sandboxes) pruneOutput() {
 		return
 	}
 	for _, sb := range s.sandboxesInCreationOrder() {
-		if s.metrics.retainedOutput.Load() <= limit || !sb.mu.TryLock() {
+		if s.metrics.retainedOutput.Load() <= limit {
 			return
+		}
+		if !sb.mu.TryLock() {
+			continue
 		}
 		for !sb.forgotten && s.metrics.retainedOutput.Load() > limit {
 			if _, ok := sb.dropOldestLocked(); !ok {

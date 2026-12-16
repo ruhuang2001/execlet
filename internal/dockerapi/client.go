@@ -38,10 +38,11 @@ func Dial(ctx context.Context, socketPath string) (*Client, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", socketPath)
 		},
-		MaxIdleConns:       16,
-		IdleConnTimeout:    90 * time.Second,
-		DisableCompression: true,
-		ForceAttemptHTTP2:  false,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+		DisableCompression:  true,
+		ForceAttemptHTTP2:   false,
 	}
 	c := &Client{base: "http://docker", http: &http.Client{Transport: tr}}
 	if err := c.Negotiate(ctx); err != nil {

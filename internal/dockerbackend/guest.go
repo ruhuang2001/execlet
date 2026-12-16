@@ -26,15 +26,17 @@ import (
 var binaries embed.FS
 
 type guestSession struct {
-	closed    bool
-	readers   sync.Map
-	b         *Backend
-	id        string
-	lock      chan struct{}
-	stream    io.ReadWriteCloser
-	protected bool
-	runtime   string
-	mounts    []daemon.BindMount
+	closed      bool
+	readers     sync.Map
+	b           *Backend
+	id          string
+	lock        chan struct{}
+	stream      io.ReadWriteCloser
+	execControl bool
+	nativeExec  bool
+	protected   bool
+	runtime     string
+	mounts      []daemon.BindMount
 }
 
 func (b *Backend) SetGuestAgent(mode string, required bool) error {
@@ -83,80 +85,73 @@ func guestArchive(arch string) ([]byte, error) {
 	data, _ := archiveCache.LoadOrStore(arch, buf.Bytes())
 	return data.([]byte), nil
 }
-func (b *Backend) guestImage(ctx context.Context, cfg *dockerapi.ContainerConfig) ([]byte, error) {
+func (b *Backend) guestImage(ctx context.Context, cfg *dockerapi.ContainerConfig) ([]byte, string, error) {
 	if b.guestMode != "auto" {
-		return nil, nil
+		return nil, "", nil
 	}
 	info, err := b.api.ImageInspect(ctx, cfg.Image)
 	if info.ID != "" {
 		cfg.Image = info.ID
 	}
 	if err == nil && info.Architecture != "" {
-		return guestArchive(info.Architecture)
+		archive, archiveErr := guestArchive(info.Architecture)
+		return archive, info.Config.User, archiveErr
 	}
 	archive, archiveErr := guestArchive(runtime.GOARCH)
-	return archive, errors.Join(fmt.Errorf("image architecture unavailable; staged host architecture %s", runtime.GOARCH), err, archiveErr)
+	return archive, "", errors.Join(fmt.Errorf("image architecture unavailable; staged host architecture %s", runtime.GOARCH), err, archiveErr)
 }
-func (b *Backend) startGuest(ctx context.Context, id string, spec daemon.ContainerSpec) error {
-	raw, err := b.captureAs(ctx, id, "", []string{protocol.Binary, "identity"})
-	if err != nil {
-		return err
+
+func (b *Backend) startGuest(ctx context.Context, id string, spec daemon.ContainerSpec, imageUser string) error {
+	cmd := []string{protocol.Binary, "daemon", "--socket", protocol.Socket}
+	execUser := "0:0"
+	if imageUser == "" {
+		execUser = ""
+		cmd = append(cmd, "--inherit-identity")
 	}
-	var identity protocol.Identity
-	if err := json.Unmarshal(raw, &identity); err != nil {
-		return err
-	}
-	cmd := []string{protocol.Binary, "daemon", "--socket", protocol.Socket, "--identity", string(raw)}
 	if spec.Network == daemon.NetworkFiltered {
 		cmd = append(cmd, "--filtered")
 	}
-	eid, err := b.api.ExecCreate(ctx, id, dockerapi.ExecConfig{User: "0:0", Cmd: cmd})
-	if err != nil {
-		return err
-	}
-	if err = b.api.ExecStartDetached(ctx, eid); err != nil {
-		return err
-	}
-	g := &guestSession{b: b, id: id, lock: make(chan struct{}, 1), runtime: spec.Runtime, protected: identity.UID != 0, mounts: slices.Clone(spec.Mounts)}
+	g := &guestSession{b: b, id: id, lock: make(chan struct{}, 1), runtime: spec.Runtime, mounts: slices.Clone(spec.Mounts)}
 	ctx, cancel := context.WithTimeout(ctx, daemon.BackendCallTimeout)
 	defer cancel()
-	for {
-		var out protocol.Result
-		err = g.call(ctx, 'H', protocol.Request{}, &out)
-		if err == nil {
-			if out.Version != protocol.Version {
-				g.close()
-				return errors.New("incompatible guest protocol")
-			}
-			for _, check := range []struct {
-				path string
-				mode int64
-				typ  daemon.FileType
-			}{
-				{PidDir, 0o700, daemon.FileTypeDir}, {protocol.Socket, 0o600, daemon.FileTypeOther},
-			} {
-				var entry daemon.FileEntry
-				if err := g.call(ctx, 'S', protocol.Request{Path: check.path}, &entry); err != nil {
-					g.close()
-					return err
-				}
-				if entry.Mode != check.mode || entry.UID != 0 || entry.GID != 0 || entry.Type != check.typ {
-					g.close()
-					return fmt.Errorf("unexpected guest control permissions on %s", check.path)
-				}
-			}
-			b.guests.Store(id, g)
-			return nil
-		}
-		if daemon.CodeOf(err) == daemon.CodeInvalidState {
+	if err := g.attach(ctx, cmd, execUser); err != nil {
+		return err
+	}
+	init := protocol.Request{Op: "init"}
+	if imageUser != "" {
+		raw, err := b.capture(ctx, id, []string{protocol.Binary, "identity"})
+		if err != nil {
+			g.close()
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("guest handshake: %w", err)
-		case <-time.After(25 * time.Millisecond):
+		if err := json.Unmarshal(raw, &init.Identity); err != nil || init.Identity == nil || init.Identity.Dir == "" {
+			g.close()
+			return errors.New("invalid guest workload identity")
+		}
+		g.protected = init.Identity.UID != 0
+	}
+	var hello protocol.Result
+	if _, err := g.roundTrip(ctx, 'H', init, &hello); err != nil {
+		g.close()
+		return fmt.Errorf("guest handshake: %w", err)
+	}
+	if len(hello.ControlFiles) != 2 {
+		g.close()
+		return errors.New("incompatible guest protocol")
+	}
+	for i, check := range []struct {
+		name string
+		mode int64
+		typ  string
+	}{{"execlet", 0o700, "dir"}, {"agent.sock", 0o600, "other"}} {
+		entry := hello.ControlFiles[i]
+		if entry.Name != check.name || entry.Mode != check.mode || entry.UID != 0 || entry.GID != 0 || entry.Type != check.typ {
+			g.close()
+			return fmt.Errorf("unexpected guest control permissions on %s", check.name)
 		}
 	}
+	b.guests.Store(id, g)
+	return nil
 }
 func (b *Backend) guest(id string) *guestSession {
 	v, ok := b.guests.Load(id)
@@ -201,19 +196,82 @@ func (g *guestSession) call(ctx context.Context, kind byte, req protocol.Request
 	return err
 }
 
+func (g *guestSession) tryControl(ctx context.Context, op, id string, out any) bool {
+	if g == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	return g.call(ctx, 'D', protocol.Request{Op: op, ID: id}, out) == nil
+}
+
+func (g *guestSession) attach(ctx context.Context, cmd []string, user string) error {
+	attachCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	handshake := context.AfterFunc(ctx, stop)
+	stream, err := g.b.api.ExecAttach(attachCtx, g.id, dockerapi.ExecConfig{User: user, Cmd: cmd}, false)
+	if !handshake() {
+		if stream != nil {
+			_ = stream.Close()
+		}
+		stop()
+		return ctx.Err()
+	}
+	if err != nil {
+		stop()
+		if strings.Contains(err.Error(), "is paused") {
+			return &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox is paused"}
+		}
+		return err
+	}
+	g.stream = &guestStream{ReadWriteCloser: stream, stop: stop}
+	return nil
+}
+
+func (g *guestSession) acquire(ctx context.Context) error {
+	select {
+	case g.lock <- struct{}{}:
+		if g.closed {
+			<-g.lock
+			return errors.New("guest relay closed")
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *guestSession) connect(ctx context.Context) (protocol.Result, error) {
+	var hello protocol.Result
+	if main := g.b.guest(g.id); main != nil && main != g {
+		if err := main.acquire(ctx); err != nil {
+			return hello, err
+		}
+		defer func() { <-main.lock }()
+	}
+	if err := g.attach(ctx, []string{protocol.Binary, "connect"}, "0:0"); err != nil {
+		return hello, err
+	}
+	_, err := g.roundTrip(ctx, 'H', protocol.Request{}, &hello)
+	return hello, err
+}
+
 func (g *guestSession) exchange(ctx context.Context, kind byte, req protocol.Request, out any) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, daemon.BackendCallTimeout)
 	defer cancel()
-	select {
-	case g.lock <- struct{}{}:
-		defer func() { <-g.lock }()
-	case <-ctx.Done():
-		return false, ctx.Err()
+	if err := g.acquire(ctx); err != nil {
+		return false, err
 	}
-	if g.closed {
-		return false, errors.New("guest relay closed")
-	}
-	if g.stream != nil {
+	defer func() { <-g.lock }()
+	if g.stream == nil {
+		hello, err := g.connect(ctx)
+		if err != nil {
+			return false, err
+		}
+		if kind == 'H' {
+			*out.(*protocol.Result) = hello
+			return true, nil
+		}
+	} else if kind != 'D' || req.Op == "cleanup" {
 		state, err := g.b.api.ContainerInspect(ctx, g.id)
 		if err != nil {
 			return false, err
@@ -222,54 +280,37 @@ func (g *guestSession) exchange(ctx context.Context, kind byte, req protocol.Req
 			return false, &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox is paused"}
 		}
 	}
-	opening := g.stream == nil
-	if opening {
-		attachCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
-		handshake := context.AfterFunc(ctx, stop)
-		stream, err := g.b.api.ExecAttach(attachCtx, g.id, dockerapi.ExecConfig{User: "0:0", Cmd: []string{protocol.Binary, "connect"}}, false)
-		if !handshake() {
-			if stream != nil {
-				_ = stream.Close()
-			}
-			stop()
-			return false, ctx.Err()
-		}
-		if err != nil {
-			stop()
-			if strings.Contains(err.Error(), "is paused") {
-				return false, &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox is paused"}
-			}
-			return false, err
-		}
-		g.stream = &guestStream{ReadWriteCloser: stream, stop: stop}
+	if kind == 'D' && !g.execControl {
+		return false, &daemon.Error{Code: daemon.CodeUnavailable, Message: "guest execution control unavailable"}
 	}
+	if req.Op == "start-native" && !g.nativeExec {
+		return false, errNativeUnsupported
+	}
+	return g.roundTrip(ctx, kind, req, out)
+}
+
+func (g *guestSession) roundTrip(ctx context.Context, kind byte, req protocol.Request, out any) (bool, error) {
 	stream := g.stream
 	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
-	var err error
-	if opening && kind != 'H' {
-		var hello protocol.Result
-		if err = protocol.Write(stream, 'H', protocol.Request{}); err == nil {
-			err = readGuestReply(stream, 'H', protocol.Request{}, &hello)
-		}
-		if err == nil && hello.Version != protocol.Version {
-			err = errors.New("incompatible guest protocol")
-		}
-	}
-	attempted := err == nil
-	if attempted {
-		err = protocol.Write(stream, kind, req)
-		if errors.Is(err, protocol.ErrFrameTooLarge) {
-			attempted = false
-			err = &daemon.Error{Code: daemon.CodePayloadTooLarge, Message: err.Error(), Err: err}
-		}
+	err := protocol.Write(stream, kind, req)
+	attempted := !errors.Is(err, protocol.ErrFrameTooLarge)
+	if !attempted {
+		err = &daemon.Error{Code: daemon.CodePayloadTooLarge, Message: err.Error(), Err: err}
 	}
 	if err == nil {
 		err = readGuestReply(stream, kind, req, out)
+		if err == nil && kind == 'H' {
+			hello := out.(*protocol.Result)
+			if hello.Version != protocol.Version {
+				err = errors.New("incompatible guest protocol")
+			}
+			g.execControl, g.nativeExec = hello.ExecControl, hello.NativeExec
+		}
 	}
 	if !stop() {
 		err = ctx.Err()
 	}
-	if _, applicationError := errors.AsType[*daemon.Error](err); err != nil && !applicationError {
+	if _, applicationError := errors.AsType[*daemon.Error](err); err != nil && (!applicationError || kind == 'H') {
 		_ = stream.Close()
 		g.stream = nil
 	}

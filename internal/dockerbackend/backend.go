@@ -111,7 +111,7 @@ func (b *Backend) CreateWithCheckpoint(ctx context.Context, spec daemon.Containe
 		}
 		return b.api.ContainerCreate(ctx, spec.Name, cfg)
 	}
-	archive, deliveryErr := b.guestImage(ctx, &cfg)
+	archive, imageUser, deliveryErr := b.guestImage(ctx, &cfg)
 	id, err := create()
 	if err != nil && dockerapi.IsNoSuchImage(err) {
 		if err := checkpoint.SetPending(false); err != nil {
@@ -121,7 +121,7 @@ func (b *Backend) CreateWithCheckpoint(ctx context.Context, spec daemon.Containe
 			return "", fmt.Errorf("dockerbackend: pull %s: %w", spec.Image, pullErr)
 		}
 		cfg.Image = spec.Image
-		archive, deliveryErr = b.guestImage(ctx, &cfg)
+		archive, imageUser, deliveryErr = b.guestImage(ctx, &cfg)
 		id, err = create()
 	}
 	if dockerapi.IsConflict(err) && spec.Name != "" {
@@ -173,7 +173,7 @@ func (b *Backend) CreateWithCheckpoint(ctx context.Context, spec daemon.Containe
 	}
 	if b.guestMode == "auto" {
 		if deliveryErr == nil {
-			deliveryErr = b.startGuest(ctx, id, spec)
+			deliveryErr = b.startGuest(ctx, id, spec, imageUser)
 		}
 		if deliveryErr != nil {
 			b.guestUnavailable(id, deliveryErr)
@@ -270,6 +270,12 @@ func (b *Backend) Remove(ctx context.Context, containerID string) error {
 }
 
 func (b *Backend) Pause(ctx context.Context, containerID string) error {
+	if g := b.guest(containerID); g != nil {
+		if err := g.acquire(ctx); err != nil {
+			return err
+		}
+		defer func() { <-g.lock }()
+	}
 	err := b.api.ContainerPause(ctx, containerID)
 	return notFound(err, "container %s", containerID)
 }
@@ -301,19 +307,16 @@ func (b *Backend) Liveness(ctx context.Context, containerID string) (daemon.Live
 }
 
 func (b *Backend) RemoveOwned(ctx context.Context, labelKey, owner string) (int, error) {
-	filters := map[string][]string{"label": {labelKey + "=" + owner}}
-	list, err := b.api.ContainerList(ctx, true, filters)
+	ids, err := b.owned(ctx, labelKey, owner)
 	if err != nil {
 		return 0, fmt.Errorf("dockerbackend: list owned containers: %w", err)
 	}
-	removed := 0
-	var errs []error
-	for _, c := range list {
-		if err := b.Remove(ctx, c.ID); err != nil {
-			errs = append(errs, err)
-			continue
+	errs := daemon.RemoveContainers(ctx, b, ids)
+	removed := len(ids)
+	for _, err := range errs {
+		if err != nil {
+			removed--
 		}
-		removed++
 	}
 	return removed, errors.Join(errs...)
 }
@@ -333,13 +336,17 @@ func (b *Backend) CheckLegacyOwner(ctx context.Context, owner string) error {
 }
 
 func (b *Backend) Owned(ctx context.Context, owner string) ([]string, error) {
-	list, err := b.api.ContainerList(ctx, true, map[string][]string{"label": {daemon.OwnerLabelKey + "=" + owner}})
+	return b.owned(ctx, daemon.OwnerLabelKey, owner)
+}
+
+func (b *Backend) owned(ctx context.Context, labelKey, owner string) ([]string, error) {
+	list, err := b.api.ContainerList(ctx, true, map[string][]string{"label": {labelKey + "=" + owner}})
 	if err != nil {
 		return nil, err
 	}
 	var ids []string
 	for _, container := range list {
-		if container.Labels[daemon.OwnerLabelKey] == owner {
+		if container.Labels[labelKey] == owner {
 			ids = append(ids, container.ID)
 		}
 	}
@@ -381,7 +388,7 @@ func (b *Backend) Exec(ctx context.Context, containerID string, spec daemon.Exec
 		return nil, &daemon.Error{Code: daemon.CodeInvalidState, Message: "durable execution requires the guest agent"}
 	}
 	if g != nil && (spec.TimeoutMS != nil || spec.RecoveryToken != "") {
-		return b.execGuest(ctx, g, spec)
+		return b.execGuest(ctx, g, spec, nil)
 	}
 	if (g != nil && g.protected) || (g == nil && b.guestMode == "auto") {
 		pidPath = "/tmp/.execlet-" + strings.TrimPrefix(pidPath, PidDir+"/")
@@ -391,6 +398,13 @@ func (b *Backend) Exec(ctx context.Context, containerID string, spec daemon.Exec
 		return nil, err
 	}
 	wrapped := wrapCommand(pidPath, spec.Dir, spec.Env, spec.Command)
+	if g != nil && stdinDir == "" && !spec.OutputTail {
+		spec.Command = wrapped
+		proc, err := b.execGuest(ctx, g, spec, &execFiles{containerID: containerID, pidPath: pidPath})
+		if !errors.Is(err, errNativeUnsupported) {
+			return proc, err
+		}
+	}
 	execEnv := spec.Env
 	controlToken := ""
 	if spec.TimeoutMS != nil {
@@ -488,6 +502,12 @@ func (b *Backend) OOMKillCount(ctx context.Context, containerID string) (int64, 
 			return 1, nil
 		}
 		return 0, errors.New("dockerbackend: runsc host oom_kill counter unavailable")
+	}
+	var events []byte
+	if inspectErr == nil && !c.State.Paused && b.guest(containerID).tryControl(ctx, "oom", "", &events) {
+		if n, err := dockerapi.ParseOOMKill(events); err == nil && n >= 0 {
+			return n, nil
+		}
 	}
 	out, err := b.captureControl(ctx, containerID, []string{"/bin/sh", "-c", dockerapi.OOMScript})
 	if err == nil {

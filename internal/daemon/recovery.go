@@ -163,7 +163,7 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 				sb.terminals[id] = true
 			}
 			if sb.state != StatePaused {
-				unsafe = s.refreshTerminals(ctx, sb) != nil
+				unsafe = s.refreshTerminalsForRecovery(ctx, sb) != nil
 				for _, running := range sb.terminals {
 					unsafe = unsafe || running
 				}

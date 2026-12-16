@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ruhuang2001/execlet/internal/wirejson"
 )
@@ -20,6 +21,8 @@ type TerminalBackend interface {
 	ReadTerminal(context.Context, string, string, int64) ([]byte, int64, bool, error)
 	CloseTerminal(context.Context, string, string) error
 }
+
+const maxConcurrentTerminals = 8
 
 type terminalRef struct {
 	backend   TerminalBackend
@@ -118,7 +121,7 @@ func (s *Sandboxes) openTerminal(ctx context.Context, sandboxID string, spec Exe
 			active++
 		}
 	}
-	if active >= 8 {
+	if active >= maxConcurrentTerminals {
 		return "", errorf(CodeRateLimited, "terminal limit reached")
 	}
 
@@ -283,6 +286,14 @@ type terminalStatus interface {
 }
 
 func (s *Sandboxes) refreshTerminals(ctx context.Context, sb *sandbox) error {
+	return s.refreshTerminalsWithTimeout(ctx, sb, BackendCallTimeout)
+}
+
+func (s *Sandboxes) refreshTerminalsForRecovery(ctx context.Context, sb *sandbox) error {
+	return s.refreshTerminalsWithTimeout(ctx, sb, maxConcurrentTerminals*BackendCallTimeout)
+}
+
+func (s *Sandboxes) refreshTerminalsWithTimeout(ctx context.Context, sb *sandbox, timeout time.Duration) error {
 	if len(sb.terminals) == 0 {
 		return nil
 	}
@@ -294,10 +305,12 @@ func (s *Sandboxes) refreshTerminals(ctx context.Context, sb *sandbox) error {
 	if !ok {
 		return nil
 	}
+	refreshCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	finished := 0
 	for id, running := range sb.terminals {
 		if running {
-			done, err := status.TerminalDone(ctx, sb.container, id)
+			done, err := status.TerminalDone(refreshCtx, sb.container, id)
 			if err != nil {
 				if CodeOf(backendError(err)) == CodeNotFound {
 					delete(sb.terminals, id)
@@ -314,7 +327,7 @@ func (s *Sandboxes) refreshTerminals(ctx context.Context, sb *sandbox) error {
 		if !sb.terminals[id] {
 			finished++
 			if finished > 8 {
-				if err := b.CloseTerminal(ctx, sb.container, id); err != nil && CodeOf(backendError(err)) != CodeNotFound {
+				if err := b.CloseTerminal(refreshCtx, sb.container, id); err != nil && CodeOf(backendError(err)) != CodeNotFound {
 					return backendError(err)
 				}
 				delete(sb.terminals, id)

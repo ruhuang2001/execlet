@@ -31,7 +31,11 @@ source_dir=$repo
 revision=$(git -C "$repo" rev-parse HEAD)
 harness=(internal/daemon/output_bench_test.go internal/daemon/event_journal_bench_test.go cmd/execletctl/mcp_sync_bench_test.go)
 working_tree_dirty=false
-if [ -n "$(git -C "$repo" status --porcelain=v1 --untracked-files=normal)" ]; then
+dirty_paths=(':(glob)cmd/**/*.go' ':(glob)internal/**/*.go' go.mod go.sum)
+if [[ -n "$reference" ]]; then
+  dirty_paths=("${harness[@]}")
+fi
+if [ -n "$(git --no-optional-locks -C "$repo" status --porcelain=v1 --untracked-files=normal -- "${dirty_paths[@]}")" ]; then
   working_tree_dirty=true
 fi
 if [ -n "$reference" ]; then

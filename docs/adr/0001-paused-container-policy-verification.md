@@ -16,7 +16,9 @@ and network mode from Docker's inspected host configuration, and verify its
 mounts from the inspected mount list. Do not attempt a guest exec while the
 container is paused. For `runsc`, continue to verify kernel resource limits from
 host cgroup files, but skip guest network-interface checks until the container
-resumes.
+resumes. After recovery, the daemon does not automatically repeat that
+guest-side network check on resume; it relies on Docker's inspected network mode
+for an adopted container.
 
 Creation still performs the guest-side cgroup check before the daemon commits
 the sandbox as running. A pending journal record may exist while creation is in
@@ -26,6 +28,6 @@ flight so recovery can reconcile an uncertain Docker create.
 
 Recovery can adopt a paused container without briefly unpausing it. The paused
 path cannot recheck guest-side volume size bounds, mount permissions, or network
-interfaces. It relies on creation-time guest verification and Docker's inspected
-configuration and mount list until the container resumes. `runsc` resource
-limits remain verifiable from host cgroup files while paused.
+interfaces. It relies on creation-time guest verification, Docker's inspected
+network mode, and the inspected mount list for the adopted container's lifetime.
+`runsc` resource limits remain verifiable from host cgroup files while paused.

@@ -43,6 +43,7 @@ class DockerFault:
         self.pause_waiting = threading.Event()
         self.release_pause = threading.Event()
         self.pause_then_fail = False
+        self.reject_pause_id = None
         self.reject_create = False
         self.drop_create = False
         self.delay_create = False
@@ -123,6 +124,9 @@ class DockerFault:
                             command[:3] == ['python3', '-I', '-c'] and command[4:5] == ['start'])
                     start_mode = outer.start_targets.get(path.split('/')[-2]) if '/exec/' in path and path.endswith('/start') else None
                     fail = outer.fail_remove and line.startswith('DELETE ') and '/containers/' in path
+                    if outer.reject_pause_id and line.startswith('POST ') and path.endswith(f'/containers/{outer.reject_pause_id}/pause'):
+                        outer.reject_pause_id = None
+                        fail = True
                     if outer.fail_identity and line.startswith('POST ') and path.endswith('/exec'):
                         command = json.loads(body).get('Cmd', [])
                         if (len(command) == 2 and command[0] == 'cat'

@@ -233,7 +233,7 @@ def probe(binary, out, *, recoverable):
                     except OSError:
                         time.sleep(0.04)
 
-                def create():
+                def create(**limits):
                     sb = call(
                         "POST",
                         "/v1/sandboxes",
@@ -241,6 +241,7 @@ def probe(binary, out, *, recoverable):
                             "image": "python:3.12-alpine",
                             "network": "none",
                             "max_concurrent_executions": 2,
+                            **limits,
                         },
                         201,
                     )
@@ -292,11 +293,11 @@ def probe(binary, out, *, recoverable):
                     assert pid_file and pid_file not in docker("exec", cid, "ls", "-A", "/run/execlet").splitlines()
                     assert call("GET", base + "/files/stat?path=/tmp")["type"] == "dir"
                     record("dropped_cleanup", {"removed": pid_file, "reconnected": True})
-                    for fault in ("drop_forget", "old_guest"):
-                        proxy.fault = fault
-                        if fault == "old_guest":
+                    for fault in ("drop_forget", "old_guest", "low_memory"):
+                        proxy.fault = "" if fault == "low_memory" else fault
+                        if fault != "drop_forget":
                             call("DELETE", base)
-                            sb, base = create()
+                            sb, base = create(memory_mb=64) if fault == "low_memory" else create()
                             assert sb["agent_mode"] == "guest"
                         ex = call("POST", base + "/executions", {"command": ["echo", fault]}, 201)
                         eid = ex["id"]
@@ -379,6 +380,13 @@ def probe(binary, out, *, recoverable):
                 error = call("GET", base + "/files/stat?path=/tmp", expect=502)
                 assert error["code"] == "backend_error"
                 count = len([e for e in proxy.frames if e["kind"] == "H"])
+                if not recoverable:
+                    docker("pause", cid)
+                    try:
+                        rejected = call("POST", base + "/executions", {"command": ["true"]}, 409)
+                        assert rejected["code"] == "invalid_state", rejected
+                    finally:
+                        docker("unpause", cid)
                 assert call("GET", base + "/files/stat?path=/tmp")["type"] == "dir"
                 assert sum(e["kind"] == "H" for e in proxy.frames) == count + 1
                 record(

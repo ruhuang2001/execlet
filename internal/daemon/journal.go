@@ -76,7 +76,8 @@ func OpenJournal(dir, owner string) (*Journal, error) {
 					err = errors.New("stale state temp must be a private regular file")
 					break
 				}
-				if err = os.Remove(path); err != nil {
+				if removeErr := os.Remove(path); removeErr != nil {
+					err = removeErr
 					break
 				}
 				continue

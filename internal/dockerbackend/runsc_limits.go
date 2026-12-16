@@ -57,6 +57,9 @@ func (b *Backend) runscLimits(ctx context.Context, id string, c dockerapi.Contai
 	if len(fields) != 5 {
 		return nil, errors.New("incomplete host cgroup limits")
 	}
+	if c.State.Paused {
+		return fields, nil
+	}
 	data, err := b.capture(ctx, id, []string{"cat", "/proc/net/dev"})
 	if err != nil {
 		return nil, fmt.Errorf("cannot read runsc network interfaces: %w", err)

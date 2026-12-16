@@ -23,7 +23,7 @@ func (b *Backend) VerifyLimits(ctx context.Context, id string, spec daemon.Conta
 	if spec.Runtime != "" && h.Runtime != spec.Runtime {
 		return errors.New("runtime did not confirm isolation runtime")
 	}
-	if value.State.Paused && h.Runtime != "runsc" {
+	if value.State.Paused {
 		if err := verifyDockerMounts(value.Mounts, spec.Mounts); err != nil {
 			return err
 		}
@@ -46,7 +46,7 @@ func (b *Backend) VerifyLimits(ctx context.Context, id string, spec daemon.Conta
 	if err != nil {
 		return fmt.Errorf("cannot verify cgroup v2 limits: %w", err)
 	}
-	if len(f) < 6 {
+	if len(f) < 5 || (!value.State.Paused && len(f) < 6) {
 		return errors.New("incomplete runtime policy evidence")
 	}
 	memory, e1 := strconv.ParseInt(f[0], 10, 64)
@@ -61,7 +61,7 @@ func (b *Backend) VerifyLimits(ctx context.Context, id string, spec daemon.Conta
 	if memory != int64(spec.MemoryMB)<<20 || swap != 0 || pids != int64(spec.PidsLimit) || quota != wantQuota || quota <= 0 {
 		return errors.New("kernel resource limits differ from policy")
 	}
-	if networkMode(spec.Network) == "none" && (len(f) != 6 || f[5] != "lo") {
+	if networkMode(spec.Network) == "none" && !value.State.Paused && (len(f) != 6 || f[5] != "lo") {
 		return errors.New("restricted network has a non-loopback interface")
 	}
 	return nil

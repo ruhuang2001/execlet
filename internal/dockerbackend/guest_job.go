@@ -129,11 +129,16 @@ func (b *Backend) ForgetExecution(ctx context.Context, containerID, executionID,
 	if g == nil || token == "" {
 		return &daemon.Error{Code: daemon.CodeInvalidState, Message: "missing durable guest identity"}
 	}
-	var result protocol.Result
-	err := g.call(ctx, 'C', protocol.Request{ID: executionID, Op: "forget", RecoveryToken: token}, &result)
+	err := g.forgetJob(ctx, executionID, token)
 	if daemon.CodeOf(err) == daemon.CodeNotFound {
 		return nil
 	}
+	return err
+}
+
+func (g *guestSession) forgetJob(ctx context.Context, executionID, token string) error {
+	var result protocol.Result
+	err := g.call(ctx, 'C', protocol.Request{ID: executionID, Op: "forget", RecoveryToken: token}, &result)
 	if err == nil && !result.Done {
 		return daemon.ErrGuestJobRunning
 	}
@@ -171,7 +176,7 @@ func (p *guestProcess) follow() {
 			}
 			if p.native && reader != p.g {
 				p.g.closeReader(p.id)
-				reader, req.WaitMS = p.g, 0
+				reader, req.WaitMS = p.g, shortWaitMS
 			} else if retried {
 				p.err = errors.Join(daemon.ErrGuestLost, err)
 				return
@@ -205,7 +210,9 @@ func (p *guestProcess) follow() {
 		if result.Done && len(result.Stdout) == 0 && len(result.Stderr) == 0 {
 			p.result = result
 			if p.token == "" {
-				_ = p.g.call(context.Background(), 'C', protocol.Request{ID: p.id, Op: "forget"}, &result)
+				if err := p.g.forgetJob(context.Background(), p.id, ""); err != nil && daemon.CodeOf(err) != daemon.CodeNotFound {
+					p.g.b.deferCleanup(&execFiles{containerID: p.g.id, guestJob: p.id, exited: true, cleaned: true})
+				}
 			}
 			return
 		}

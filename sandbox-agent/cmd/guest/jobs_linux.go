@@ -262,12 +262,7 @@ func (s *server) start(r protocol.Request, terminal bool) (*job, error) {
 	}
 	j.pid = cmd.Process.Pid
 	if r.Op == "start-native" {
-		go func() {
-			err := cmd.Wait()
-			j.mu.Lock()
-			defer j.mu.Unlock()
-			j.finish(cmd, readDone, err)
-		}()
+		go j.wait(cmd, readDone, 0, 0)
 		return j, nil
 	}
 	timeout := time.Duration(r.TimeoutMS) * time.Millisecond

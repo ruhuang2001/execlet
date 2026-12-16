@@ -36,6 +36,7 @@ class Engine(socketserver.ThreadingUnixStreamServer):
         self.fault = ""
         self.calls = []
         self.frames = []
+        self.forgotten = set()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -122,6 +123,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if kind == "D" and op == "cleanup" and self.server.fault == "drop_cleanup":
                         self.server.fault = ""
                         return
+                    if kind == "C" and op == "forget" and self.server.fault == "drop_forget":
+                        self.server.fault = ""
+                        return
                     upstream.sendall(head + raw)
                     data = bytearray()
                     while len(data) < 5 or len(data) < 5 + int.from_bytes(
@@ -145,6 +149,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         return
                     if kind == "H" and self.server.fault == "version":
                         data = data.replace(b'"Version":1', b'"Version":9')
+                    if kind == "H" and self.server.fault == "old_guest":
+                        hello = json.loads(data[5:])
+                        del hello["NativeExec"]
+                        payload = json.dumps(hello).encode()
+                        data = data[:1] + struct.pack(">I", len(payload)) + payload
+                    if kind == "C" and op == "forget" and json.loads(data[5:]).get("Done"):
+                        self.server.forgotten.add(req["ID"])
                     if kind == "S" and self.server.fault == "oversize":
                         self.server.fault = ""
                         data = b"s" + struct.pack(">I", (1 << 20) + 1)
@@ -281,6 +292,33 @@ def probe(binary, out, *, recoverable):
                     assert pid_file and pid_file not in docker("exec", cid, "ls", "-A", "/run/execlet").splitlines()
                     assert call("GET", base + "/files/stat?path=/tmp")["type"] == "dir"
                     record("dropped_cleanup", {"removed": pid_file, "reconnected": True})
+                    for fault in ("drop_forget", "old_guest"):
+                        proxy.fault = fault
+                        if fault == "old_guest":
+                            call("DELETE", base)
+                            sb, base = create()
+                            assert sb["agent_mode"] == "guest"
+                        ex = call("POST", base + "/executions", {"command": ["echo", fault]}, 201)
+                        eid = ex["id"]
+                        for _ in range(100):
+                            ex = call("GET", base + "/executions/" + eid)
+                            if ex["state"] == "completed":
+                                break
+                            time.sleep(0.03)
+                        assert ex["exit_code"] == 0 and ex["stdout"] == fault + "\n", ex
+                        if fault == "drop_forget":
+                            for _ in range(100):
+                                if eid in proxy.forgotten:
+                                    break
+                                time.sleep(0.03)
+                            assert not proxy.fault and eid in proxy.forgotten, eid
+                        ops = [f["op"] for f in proxy.frames if f["id"] == eid]
+                        if fault == "drop_forget":
+                            assert ops.count("forget") == 2, ops
+                        else:
+                            assert "start-native" not in ops, ops
+                        record(fault, {"result": ex, "ops": ops})
+                    proxy.fault = ""
                     call("DELETE", base)
                 sb, base = create()
                 assert sb["agent_mode"] == "guest"
@@ -330,6 +368,20 @@ def probe(binary, out, *, recoverable):
                         "command": ["sh", "-c", "echo once >>/tmp/native; cat /tmp/native"],
                         "idempotency_key": "lost-native-start",
                     }, "/tmp/native")
+                    native_child = call("POST", base + "/executions", {
+                        "command": ["sh", "-c", "(sleep 1; printf done >/tmp/native-child-finished) >/dev/null 2>&1 </dev/null & exit 7"],
+                    }, 201)
+                    time.sleep(0.2)
+                    active = call("GET", base + "/executions/" + native_child["id"])
+                    assert active["state"] == "running", active
+                    for _ in range(100):
+                        native_child = call("GET", base + "/executions/" + native_child["id"])
+                        if native_child["state"] == "completed":
+                            break
+                        time.sleep(0.03)
+                    assert native_child["state"] == "completed" and native_child["exit_code"] == 7
+                    assert docker("exec", cid, "cat", "/tmp/native-child-finished") == "done"
+                    record("native_child_lifetime", {"while_child_running": active["state"], "result": native_child})
                 docker("exec", cid, "touch", "/tmp/finish")
                 for _ in range(100):
                     other = call("GET", base + "/executions/" + sibling["id"])

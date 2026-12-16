@@ -37,8 +37,13 @@ func (p *process) Stderr() io.Reader { return p.stderr }
 func (p *process) Wait() (int, error) {
 	if p.guest != nil {
 		code, err := p.guest.Wait()
+		if err != nil {
+			p.guestJob = p.guest.id
+			p.b.deferCleanup(p.execFiles)
+			return -1, err
+		}
 		p.b.cleanupAfterExit(p.execFiles)
-		return code, err
+		return code, nil
 	}
 	<-p.done
 

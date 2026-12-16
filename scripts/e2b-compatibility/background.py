@@ -554,7 +554,11 @@ def b11(ctx):
             cut, replay = Fault('GET', path, 'cut'), Fault('GET', path, 'replay')
             ctx.local.faults.arm('retry', cut, replay)
             attached(ctx, job.sid, info['pid'], wait=0, callbacks=ctx.language == 'typescript')
-        before = len(traffic(ctx, 'GET', '/commands/' + str(info['pid'])))
+        command_path = f'/{job.sid}/commands/{info["pid"]}'
+        if attach:
+            assert ctx.wait_until(lambda: bool(traffic(ctx, 'GET', command_path)), 5), 'attach lookup was not recorded'
+        before = len(traffic(ctx, 'GET', command_path))
+        assert before == int(attach), (command_path, before)
         job.release()
         reply = wait(ctx, handle='attached' if attach else 'h')
         value = outcome(reply)
@@ -564,7 +568,7 @@ def b11(ctx):
         records = ctx.local.faults.requests('retry', 'GET')
         assert cut.remaining == replay.remaining == 0 and any(r.get('partial_frame') for r in records)
         assert any(r['fault'] == 'replay' and r.get('last_event_id') is not None for r in records), records
-        assert len(traffic(ctx, 'GET', '/commands/' + str(info['pid']))) == before
+        assert len(traffic(ctx, 'GET', command_path)) == before
         ctx.check(('attach' if attach else 'start') + ' resumes once from delivered event ID', True,
                   {'fault': 'cut+replay', 'fired': True, 'requests': records})
         ctx.ok('kill', 'cleanup retry', id=job.sid)

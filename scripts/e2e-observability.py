@@ -26,7 +26,10 @@ sources = [*Path('internal').rglob('*.go'), *Path('cmd/execletd').rglob('*.go'),
 mode = 'healthy'
 proxy_requests = []
 runner_blocked = threading.Event()
+runner_inspect_blocked = threading.Event()
 release_runner = threading.Event()
+reaper_liveness_after_runner_block = threading.Event()
+eviction_target = None
 docker_host = os.environ.get('DOCKER_HOST') or subprocess.check_output(
     ['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], text=True).strip()
 assert docker_host.startswith('unix://'), docker_host
@@ -48,9 +51,12 @@ class Forward(socketserver.BaseRequestHandler):
             data += part
         path = data.split(b' ', 2)[1].decode()
         proxy_requests.append({'path': path, 'mode': mode})
-        if mode == 'delay-liveness' and '/containers/json?' in path and owned[0] in path:
+        if mode == 'delay-liveness' and eviction_target and f'/containers/{eviction_target}/json' in path:
             runner_blocked.set()
+            runner_inspect_blocked.set()
             release_runner.wait(timeout=8)
+        if mode == 'delay-liveness' and '/containers/json?' in path and owner in path and runner_blocked.is_set():
+            reaper_liveness_after_runner_block.set()
         if path.split('?', 1)[0].endswith('/containers/create') and mode == 'create-error':
             body = json.dumps({'message': secret}).encode()
             self.request.sendall(b'HTTP/1.1 500 Internal Server Error\r\nContent-Length: ' + str(len(body)).encode() + b'\r\nConnection: close\r\n\r\n' + body)
@@ -215,11 +221,15 @@ try:
                           headers=[('X-Request-ID', 'eviction-correlation')],
                           payload={'command': ['sleep', '30']})
         evicted_execution = json.loads(running['body'])['id']
-        owned = subprocess.check_output(['docker', 'ps', '-aq', '--filter', 'label=execlet.owner=' + owner], text=True).split()
+        owned = subprocess.check_output(['docker', 'ps', '-aq', '--no-trunc', '--filter', 'label=execlet.owner=' + owner], text=True).split()
         check('only owned eviction target', len(owned) == 1)
+        eviction_target = owned[0]
         mode = 'delay-liveness'
         subprocess.run(['docker', 'rm', '-f', *owned], check=True, capture_output=True)
         check('runner blocked before finalization', runner_blocked.wait(timeout=5))
+        check('runner container liveness inspect blocked', runner_inspect_blocked.is_set(), [
+            eviction_target in request['path'] and request['path'].endswith('/json') and request['mode'] == 'delay-liveness'
+            for request in proxy_requests])
         terminal = None
         for _ in range(100):
             terminal = json.loads(request(evicted_base + '/executions/' + evicted_execution, auth=True)['body'])
@@ -227,6 +237,8 @@ try:
                 break
             time.sleep(.05)
         check('eviction completes while runner blocked', terminal['state'] == 'completed' and terminal['termination_reason'] == 'evicted', terminal)
+        check('reaper liveness proceeds while runner inspect is blocked', reaper_liveness_after_runner_block.is_set(),
+              [request for request in proxy_requests if '/containers/json?' in request['path'] and owner in request['path']])
         before_release = [json.loads(line) for line in (out / 'execletd.jsonl').read_text().splitlines()]
         check('eviction completion logged immediately', sum(entry['msg'] == 'execution completed' and entry.get('execution_id') == evicted_execution for entry in before_release) == 1)
         mode = 'healthy'

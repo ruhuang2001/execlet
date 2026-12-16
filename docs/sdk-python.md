@@ -93,7 +93,8 @@ at or after the deadline, including while paused. Pause and resume preserve an
 updated kill-policy deadline. With the pause policy, a paused update configures the
 next running interval. Set the sandbox timeout to zero to disable its deadline.
 A zero extension leaves it unchanged. Execution deadlines stay fixed.
-Durations in seconds must be in the range 0–9,223,372,036.
+Lifetime and extension values in seconds must be in the range 0–9,223,372,036;
+values outside that range return `400 invalid_request`.
 
 ```python
 from execlet import CreateSandboxRequest, ExecuteRequest

@@ -47,12 +47,15 @@ def choose_baseline(requested):
             commit = revision(tag)
             if commit != head:
                 return tag, commit
-    if not subprocess.run(
+    has_legacy = subprocess.run(
         ["git", "merge-base", "--is-ancestor", LEGACY, "HEAD"], cwd=ROOT, stderr=subprocess.DEVNULL
-    ).returncode:
-        raise RuntimeError(
-            "Expected release tags are missing. Fetch the release tags before comparing."
-        )
+    ).returncode == 0
+    if not has_legacy:
+        if run("git", "remote"):
+            raise RuntimeError(
+                "Expected release tags are missing. Fetch the release tags before comparing."
+            )
+        return "initial", head
     if run("git", "remote"):
         raise RuntimeError(
             "No local release history. Fetch the release tags or supply API_BASELINE."

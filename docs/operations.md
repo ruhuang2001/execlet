@@ -244,7 +244,8 @@ prevent startup until connectivity returns. An unverified job, an expired
 kill-policy sandbox, a filtered network, a paused container with an active
 execution or an active terminal in a running container causes conservative
 retirement of the affected sandbox. A paused container retains its frozen
-terminal sessions and resumes them after recovery.
+terminal sessions; they remain unavailable while paused and resume when the
+sandbox is explicitly resumed.
 Recovery verifies deployment limits before pausing an eligible idle sandbox
 whose pause deadline passed during downtime. If the container disappears
 before the pause, recovery retires that sandbox and continues. If Docker

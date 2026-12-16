@@ -26,3 +26,6 @@ flight so recovery can reconcile an uncertain Docker create.
 Recovery can adopt a paused container without briefly unpausing it. This check
 relies on Docker's inspected configuration for paused containers because their
 guest-side cgroup values cannot be read until execution resumes.
+The paused path also cannot recheck guest-side volume size bounds or mount
+permissions. It relies on creation-time guest verification and Docker's
+inspected mount list until the container resumes.

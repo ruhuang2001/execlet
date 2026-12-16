@@ -262,6 +262,19 @@ func (g *guestSession) exchange(ctx context.Context, kind byte, req protocol.Req
 		return false, err
 	}
 	defer func() { <-g.lock }()
+	if req.Op == "start-native" || g.stream != nil && (kind != 'D' || req.Op == "cleanup") {
+		state, err := g.b.api.ContainerInspect(ctx, g.id)
+		if err != nil {
+			return false, err
+		}
+		if state.State.Paused {
+			return false, &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox is paused"}
+		}
+		const lowMemoryLimit = 64 << 20
+		if req.Op == "start-native" && state.HostConfig.Memory > 0 && state.HostConfig.Memory <= lowMemoryLimit {
+			return false, errNativeUnsupported
+		}
+	}
 	if g.stream == nil {
 		hello, err := g.connect(ctx)
 		if err != nil {
@@ -270,14 +283,6 @@ func (g *guestSession) exchange(ctx context.Context, kind byte, req protocol.Req
 		if kind == 'H' {
 			*out.(*protocol.Result) = hello
 			return true, nil
-		}
-	} else if kind != 'D' || req.Op == "cleanup" {
-		state, err := g.b.api.ContainerInspect(ctx, g.id)
-		if err != nil {
-			return false, err
-		}
-		if state.State.Paused {
-			return false, &daemon.Error{Code: daemon.CodeInvalidState, Message: "sandbox is paused"}
 		}
 	}
 	if kind == 'D' && !g.execControl {

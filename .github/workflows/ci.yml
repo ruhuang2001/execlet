@@ -377,6 +377,7 @@ jobs:
         env:
           PREFIX: ${{ needs.profile.outputs.legacy_tag && 'sandbox' || 'execlet' }}
         run: |
+          mkdir -p "$RUNNER_TEMP/commands"
           go build -o "$RUNNER_TEMP/commands/" ./...
           for binary in "${PREFIX}d" "${PREFIX}ctl" demo; do
             test -x "$RUNNER_TEMP/commands/$binary"

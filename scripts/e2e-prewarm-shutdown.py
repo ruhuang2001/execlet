@@ -36,8 +36,9 @@ def trial(work, binary, image, mode, row):
         rules.update(max_sandboxes=3, total_memory_mb=192, total_pids=384, total_nano_cpus=1_500_000_000)
     if mode == "lost_replies":
         rules.update(max_sandboxes=1, total_memory_mb=64, total_pids=128, total_nano_cpus=500_000_000)
-    pool_rules = {**rules, "prewarm": [{**spec, "count": 1}]}
-    d.set_policy(pool_rules if stateless or mode in ("lost_replies", "after_restart") else rules)
+    count = 2 if mode == "batch_cleanup" else 1
+    pool_rules = {**rules, "prewarm": [{**spec, "count": count}]}
+    d.set_policy(pool_rules if stateless or mode in ("lost_replies", "after_restart", "batch_cleanup") else rules)
     proxy = DockerFault(work / "docker.sock", upstream=d.host)
     d.args += ["-docker", proxy.path]
     foreign = d.docker("create", "--label", "execlet.owner=" + d.owner + "-control", digest, "true")
@@ -67,7 +68,30 @@ def trial(work, binary, image, mode, row):
                 raise AssertionError("unconfirmed standby lost its reservation")
 
         def pool_ready():
-            return "execlet_prewarm_ready 1" in d.request("/metrics")[1].splitlines()
+            return f"execlet_prewarm_ready {count}" in d.request("/metrics")[1].splitlines()
+
+        if mode == "batch_cleanup":
+            until(pool_ready)
+            original = d.owned()
+            assert len(original) == count
+            d.stop(crash=True)
+            assert set(d.owned()) == set(original)
+            d.start()
+            until(pool_ready)
+            lost, confirmed = d.owned()
+            assert not set(original).intersection((lost, confirmed))
+            with proxy.lock:
+                proxy.lost_create_id = lost
+                proxy.trace_lost_create_removal = True
+            d.stop()
+            attempts = proxy.removals()
+            assert proxy.remove_responses == [204, 404], attempts
+            assert sum(f"/containers/{confirmed}?" in r for r in attempts) == 1, attempts
+            d.require_empty()
+            assert d.docker("inspect", "-f", "{{.Id}}", foreign) == foreign
+            row.update(reclaimed=original, confirmed=confirmed, retried=lost,
+                       exact_id_delete_statuses=proxy.remove_responses, owner_empty_after_test=True)
+            return
 
         if stateless:
             assert proxy.create_waiting.wait(5)
@@ -258,7 +282,7 @@ def main():
         parser.error("this suite requires Python assertions")
     with report(args.out / "acceptance.json") as result, tempfile.TemporaryDirectory(prefix="standby-") as tmp:
         result.update(server_sha256=checksum(args.server), trials={})
-        for mode in ("delayed_reply", "early_disconnect", "unavailable", "lost_replies", "after_restart", "stateless_scan"):
+        for mode in ("delayed_reply", "early_disconnect", "unavailable", "lost_replies", "after_restart", "stateless_scan", "batch_cleanup"):
             work = Path(tmp) / mode
             work.mkdir()
             result["trials"][mode] = row = {}

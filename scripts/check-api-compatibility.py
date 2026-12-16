@@ -47,9 +47,43 @@ def choose_baseline(requested):
             commit = revision(tag)
             if commit != head:
                 return tag, commit
-    has_legacy = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", LEGACY, "HEAD"], cwd=ROOT, stderr=subprocess.DEVNULL
-    ).returncode == 0
+    legacy_object = subprocess.run(
+        ["git", "cat-file", "--batch-check"],
+        cwd=ROOT,
+        input=LEGACY + "\n",
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if legacy_object.returncode != 0:
+        raise RuntimeError(
+            f"Cannot inspect legacy API baseline {LEGACY}: {legacy_object.stderr.strip()}"
+        )
+    legacy_entry = legacy_object.stdout.strip().split()
+    if legacy_entry == [LEGACY, "missing"]:
+        has_legacy = False
+    elif (
+        len(legacy_entry) == 3
+        and legacy_entry[:2] == [LEGACY, "commit"]
+        and legacy_entry[2].isdigit()
+    ):
+        has_legacy = True
+    else:
+        raise RuntimeError(
+            f"Unexpected response while inspecting legacy API baseline: {legacy_entry!r}"
+        )
+    if has_legacy:
+        ancestry = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", LEGACY, "HEAD"],
+            cwd=ROOT,
+            text=True,
+            stderr=subprocess.PIPE,
+        )
+        if ancestry.returncode > 1:
+            raise RuntimeError(
+                f"Cannot check legacy API baseline ancestry: {ancestry.stderr.strip()}"
+            )
+        has_legacy = ancestry.returncode == 0
     if not has_legacy:
         if run("git", "remote"):
             raise RuntimeError(

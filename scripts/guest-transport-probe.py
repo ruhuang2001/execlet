@@ -119,6 +119,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             "request_bytes": n,
                         }
                     )
+                    if kind == "D" and op == "cleanup" and self.server.fault == "drop_cleanup":
+                        self.server.fault = ""
+                        return
                     upstream.sendall(head + raw)
                     data = bytearray()
                     while len(data) < 5 or len(data) < 5 + int.from_bytes(
@@ -132,7 +135,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             data.extend(chunk)
                     if (
                         kind == "C"
-                        and op == "start"
+                        and op in ("start", "start-native")
                         and self.server.fault == "lost_start"
                     ):
                         self.server.fault = ""
@@ -262,6 +265,23 @@ def probe(binary, out, *, recoverable):
                     record(fault, {"agent_mode": sb["agent_mode"], "legacy_stat": True})
                     call("DELETE", base)
                 proxy.fault = ""
+                if not recoverable:
+                    sb, base = create()
+                    assert sb["agent_mode"] == "guest"
+                    cid = "execlet-" + sb["id"]
+                    proxy.fault = "drop_cleanup"
+                    ex = call("POST", base + "/executions", {"command": ["echo", "cleanup"]}, 201)
+                    for _ in range(100):
+                        ex = call("GET", base + "/executions/" + ex["id"])
+                        if ex["state"] == "completed":
+                            break
+                        time.sleep(0.03)
+                    assert not proxy.fault and ex["exit_code"] == 0 and ex["stdout"] == "cleanup\n", ex
+                    pid_file, = [f["id"] for f in proxy.frames if f["op"] == "cleanup"]
+                    assert pid_file and pid_file not in docker("exec", cid, "ls", "-A", "/run/execlet").splitlines()
+                    assert call("GET", base + "/files/stat?path=/tmp")["type"] == "dir"
+                    record("dropped_cleanup", {"removed": pid_file, "reconnected": True})
+                    call("DELETE", base)
                 sb, base = create()
                 assert sb["agent_mode"] == "guest"
                 sibling = call("POST", base + "/executions", {"timeout_ms": 120000, "command": ["sh", "-c",
@@ -287,21 +307,29 @@ def probe(binary, out, *, recoverable):
                 assert [(v["id"], v["state"]) for v in jobs] == [(sibling["id"], "running")], jobs
                 assert docker("exec", cid, "sh", "-ec", "test ! -e /tmp/run-once; cat /tmp/sibling") == "alive"
                 record("failed_hello", {"response": rejected, "start_frames": 0, "surviving_execution": sibling["id"]})
-                proxy.fault = "lost_start"
-                ex = call("POST", base + "/executions", request, 201)
-                eid = ex["id"]
-                for _ in range(100):
-                    ex = call("GET", base + "/executions/" + eid)
-                    if ex["state"] == "completed":
-                        break
-                    time.sleep(0.03)
-                assert ex["exit_code"] == 0 and ex["stdout"] == "once\n", ex
-                assert call("POST", base + "/executions", request)["id"] == eid
-                events = [e for e in proxy.frames if e["id"] == eid]
-                assert sum(e["op"] == "start" for e in events) == 1 and any(
-                    e["op"] == ("reattach" if recoverable else "read") for e in events
-                ), events
-                record("lost_start_reply", {"id": eid, "result": ex, "frames": events})
+
+                def lost_reply(op, payload, marker):
+                    proxy.fault = "lost_start"
+                    eid = call("POST", base + "/executions", payload, 201)["id"]
+                    for _ in range(100):
+                        ex = call("GET", base + "/executions/" + eid)
+                        if ex["state"] == "completed":
+                            break
+                        time.sleep(0.03)
+                    assert not proxy.fault and ex["exit_code"] == 0 and ex["stdout"] == "once\n", ex
+                    assert call("POST", base + "/executions", payload)["id"] == eid
+                    assert docker("exec", cid, "cat", marker) == "once"
+                    events = [e for e in proxy.frames if e["id"] == eid]
+                    assert [e["op"] for e in events if e["op"].startswith("start")] == [op], events
+                    assert any(e["op"] == ("reattach" if recoverable else "read") for e in events), events
+                    record(f"lost_{op}_reply", {"id": eid, "result": ex, "frames": events})
+
+                lost_reply("start", request, "/tmp/run-once")
+                if not recoverable:
+                    lost_reply("start-native", {
+                        "command": ["sh", "-c", "echo once >>/tmp/native; cat /tmp/native"],
+                        "idempotency_key": "lost-native-start",
+                    }, "/tmp/native")
                 docker("exec", cid, "touch", "/tmp/finish")
                 for _ in range(100):
                     other = call("GET", base + "/executions/" + sibling["id"])

@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from host_harness import docker_host
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
@@ -36,15 +38,25 @@ def until(check, seconds=20):
     raise TimeoutError(check)
 
 
+def distribution(samples):
+    return {
+        "samples_ms": samples,
+        "p50_ms": statistics.median(samples),
+        "p95_ms": sorted(samples)[math.ceil(len(samples) * 0.95) - 1],
+    }
+
+
 def run(args, tmp, report):
     subprocess.run(
         ["go", "build", "-o", tmp / "execletd", "./cmd/execletd"], cwd=ROOT, check=True
     )
     owner = "prewarm-e2e-" + uuid.uuid4().hex
+    host = docker_host()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         addr = f"127.0.0.1:{sock.getsockname()[1]}"
     url = "http://" + addr
+    local_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     policy = tmp / "policy.json"
     state = tmp / "state"
     spec = {
@@ -62,7 +74,7 @@ def run(args, tmp, report):
             headers={"Content-Type": "application/json"},
             data=None if data is None else json.dumps(data).encode(),
         )
-        with urllib.request.urlopen(request, timeout=40) as response:
+        with local_http.open(request, timeout=40) as response:
             raw = response.read()
             return (
                 json.loads(raw)
@@ -87,10 +99,11 @@ def run(args, tmp, report):
     def kill(sid):
         assert http("/v1/sandboxes/" + sid, "DELETE")["state"] == "killed"
 
-    def owned():
-        return docker(
-            "ps", "-qa", "--no-trunc", "--filter", "label=execlet.owner=" + owner
-        ).splitlines()
+    def owned(sandbox_id=None):
+        args = ["ps", "-qa", "--no-trunc", "--filter", "label=execlet.owner=" + owner]
+        if sandbox_id is not None:
+            args += ["--filter", "label=execlet.id=" + sandbox_id]
+        return docker(*args).splitlines()
 
     def ready():
         delivered = {s["id"] for s in http("/v1/sandboxes")["sandboxes"]}
@@ -173,7 +186,7 @@ def run(args, tmp, report):
                     "-state-dir",
                     state,
                 ],
-                env={**os.environ, "SANDBOX_API_KEY": ""},
+                env={**os.environ, "DOCKER_HOST": host, "SANDBOX_API_KEY": ""},
                 stdout=log,
                 stderr=log,
             )
@@ -205,6 +218,10 @@ def run(args, tmp, report):
                 rules["prewarm"] = [{**spec, "image": "template:bench", "count": 1}]
                 server = start()
             ms = []
+            full_ms = []
+            create_ms = []
+            command_ms = []
+            delete_ms = []
             rows = []
             for _ in range(args.samples):
                 if group == "cold_image":
@@ -220,8 +237,12 @@ def run(args, tmp, report):
                 )
                 start_ns = time.perf_counter_ns()
                 sid = create(image)
+                created_ns = time.perf_counter_ns()
                 command(sid)
-                ms.append((time.perf_counter_ns() - start_ns) / 1e6)
+                completed_ns = time.perf_counter_ns()
+                ms.append((completed_ns - start_ns) / 1e6)
+                create_ms.append((created_ns - start_ns) / 1e6)
+                command_ms.append((completed_ns - created_ns) / 1e6)
                 cid = docker("inspect", "-f", "{{.Id}}", "execlet-" + sid)
                 assert not before or cid in before, (cid, before)
                 assert (
@@ -236,12 +257,25 @@ def run(args, tmp, report):
                 rows.append(
                     {"sandbox": sid, "container": cid, "pooled_before_create": before}
                 )
+                delete_started_ns = time.perf_counter_ns()
                 kill(sid)
-            report["latency"][group] = {
-                "samples_ms": ms,
-                "p50_ms": statistics.median(ms),
-                "p95_ms": sorted(ms)[math.ceil(len(ms) * 0.95) - 1],
-                "records": rows,
+                deleted_ns = time.perf_counter_ns()
+                delete_ms.append((deleted_ns - delete_started_ns) / 1e6)
+                full_ms.append(ms[-1] + delete_ms[-1])
+                assert not owned(sid), f"container still exists after DELETE: {sid}"
+            report["latency"][group] = {**distribution(ms), "records": rows}
+            report["full_lifecycle"][group] = {
+                "interval": (
+                    "sum of create, execution/poll, and DELETE API durations; "
+                    "excludes verifier Docker inspection"
+                ),
+                **distribution(full_ms),
+                "stages_p50_ms": {
+                    "create": statistics.median(create_ms),
+                    "execute": statistics.median(command_ms),
+                    "delete": statistics.median(delete_ms),
+                },
+                "docker_container_absent_after_each_delete": True,
             }
         ready_before = pool()
         live = create("template:bench", memory_mb=80)
@@ -344,6 +378,7 @@ def main():
     report = {
         "passed": False,
         "latency": {},
+        "full_lifecycle": {},
         "interval": "create dispatch to first completed echo",
     }
     try:

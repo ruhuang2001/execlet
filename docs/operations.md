@@ -245,7 +245,9 @@ kill-policy sandbox, a filtered network, a paused busy container or an active
 interactive terminal causes conservative retirement of the affected sandbox.
 Recovery verifies deployment limits before pausing an eligible idle sandbox
 whose pause deadline passed during downtime. If the container disappears
-before the pause, recovery retires that sandbox and continues.
+before the pause, recovery retires that sandbox and continues. If Docker
+cannot confirm the pause, recovery retries once. A second unconfirmed pause
+stops startup and leaves the container intact for the next recovery attempt.
 For older records, recovery caps oversized lifetime and idle intervals at
 9,223,372,036 seconds and honors any stored absolute deadline. New requests
 above that limit return `400 invalid_request`.

@@ -301,8 +301,9 @@ def main():
             daemon.start()
             assert proxy.reject_pause_id is None, "recovery did not try to pause the expired sandbox"
             rejected_record = request(daemon, "GET", rejected_path)
-            assert rejected_record["state"] == "killed" and rejected_record["kill_reason"] == "evicted"
-            assert daemon.owned(rejected["id"]) == []
+            assert rejected_record["state"] == "paused" and rejected_record["expires_at"] is None
+            assert daemon.owned(rejected["id"]) == [rejected_container]
+            assert daemon.docker("inspect", "-f", "{{.State.Status}}", rejected_container) == "paused"
             expired_record = request(daemon, "GET", expired_path)
             assert (
                 expired_record["state"] == "killed" and expired_record["kill_reason"] == "timeout"
@@ -319,7 +320,7 @@ def main():
             assert resumed["expires_at"] == saved["expires_at"]
             result["restart_lifetimes"] = {
                 "expired_reason": expired_record["kill_reason"],
-                "rejected_pause_reason": rejected_record["kill_reason"],
+                "retried_pause_state": rejected_record["state"],
                 "expired_pause_action": due_pause["state"],
                 "paused_kill_deadline": restored["expires_at"],
                 "paused_interval_seconds": stopped["timeout_seconds"],

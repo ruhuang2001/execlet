@@ -206,11 +206,18 @@ func RemoveContainers(ctx context.Context, backend Backend, ids []string) []erro
 	errs := make([]error, len(ids))
 	var workers sync.WaitGroup
 	slots := make(chan struct{}, shutdownWorkers)
+	_, bounded := ctx.Deadline()
 	for i, id := range ids {
 		slots <- struct{}{}
 		workers.Go(func() {
 			defer func() { <-slots }()
-			errs[i] = backend.Remove(ctx, id)
+			call := ctx
+			if !bounded {
+				var cancel context.CancelFunc
+				call, cancel = context.WithTimeout(ctx, shutdownBudget)
+				defer cancel()
+			}
+			errs[i] = backend.Remove(call, id)
 		})
 	}
 	workers.Wait()

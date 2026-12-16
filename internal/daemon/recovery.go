@@ -191,11 +191,18 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 			unsafe = !attached
 		}
 		if !unsafe && pauseDue {
-			if err := s.pauseLocked(ctx, sb, s.now()); err != nil && sb.state != StatePaused {
+			err := s.pauseLocked(ctx, sb, s.now())
+			if err != nil && sb.state != StatePaused && !errors.Is(err, ErrNotFound) && ctx.Err() == nil {
+				slog.WarnContext(ctx, "retrying unconfirmed pause during recovery", "sandbox_id", sb.id, "error_code", CodeOf(backendError(err)))
+				err = s.pauseLocked(ctx, sb, s.now())
+			}
+			if err != nil && sb.state != StatePaused {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				slog.WarnContext(ctx, "retiring expired sandbox after unconfirmed pause", "sandbox_id", sb.id)
+				if !errors.Is(err, ErrNotFound) {
+					return fmt.Errorf("pause expired sandbox %s during recovery: %w", sb.id, backendError(err))
+				}
 				unsafe = true
 			}
 		}

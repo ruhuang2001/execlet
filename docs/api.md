@@ -337,7 +337,7 @@ Request (all fields optional):
 
 ### `GET /v1/sandboxes`
 
-`200 {"sandboxes": [Sandbox, ...]}`, newest first. Killed sandboxes stay in the list as records; the server targets 64 of them, oldest dropped first (see [limits](#limits)). Busy records can delay eviction. Records with active executions or unconfirmed cleanup are protected.
+`200 {"sandboxes": [Sandbox, ...]}`, newest first. Killed sandboxes stay in the list as records; the server targets 64 of them, oldest dropped first (see [limits](#limits)). Busy records can delay retention pruning. Records with active executions or unconfirmed cleanup are protected.
 
 ### `GET /v1/sandboxes/{sandbox_id}`
 
@@ -357,8 +357,8 @@ one field, and sending both is `400 invalid_request`.
   `0` is a no-op rather than an unbounded lifetime.
 
 `200` Sandbox. A pending or killed sandbox is `409 invalid_state`; a paused one
-is updated in place without resuming. Lifetime, extension, idle and execution
-timeouts in seconds accept 0–9,223,372,036. Values outside that range return
+is updated in place without resuming. Lifetime and extension values in seconds
+accept 0–9,223,372,036. Values outside that range return
 `400 invalid_request`.
 An update never changes an execution's own deadline, and it cannot revive an
 expired sandbox. For `timeout_action: kill`, PATCH returns `409 invalid_state`

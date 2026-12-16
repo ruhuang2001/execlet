@@ -90,14 +90,23 @@ func (t *jobTail) append(stderr bool, p []byte) {
 				break
 			}
 			part = part[:min(len(part), 1<<20-t.size)]
-			if n := len(t.chunks); n > 0 {
-				last := &t.chunks[n-1]
-				if last.stderr == stderr && len(last.data)+len(part) <= 32<<10 {
+			merged := false
+			for i := len(t.chunks) - 1; i >= 0; i-- {
+				last := &t.chunks[i]
+				if last.stderr != stderr {
+					continue
+				}
+				if len(last.data)+len(part) <= 32<<10 {
 					last.data = append(last.data, part...)
 					t.size += len(part)
 					p = p[len(part):]
-					continue
+					merged = true
+					break
 				}
+				break
+			}
+			if merged {
+				continue
 			}
 			if len(t.chunks) >= 4096 {
 				break

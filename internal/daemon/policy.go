@@ -176,10 +176,22 @@ func (b *PolicyBackend) CreateWithCheckpoint(ctx context.Context, spec Container
 		return "", err
 	}
 	id, err := b.createReserved(ctx, spec, checkpoint)
-	if err != nil && id == "" {
-		b.releaseAllocation(spec.Name)
+	if err == nil {
+		return id, nil
 	}
-	return id, err
+	if id == "" {
+		b.releaseAllocation(spec.Name)
+		return "", err
+	}
+	if len(spec.Mounts) != 0 || spec.Standby {
+		return id, err
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), BackendCallTimeout)
+	defer cancel()
+	if removeErr := b.Remove(cleanup, id); removeErr != nil && !errors.Is(removeErr, ErrNotFound) {
+		return id, errorf(CodeBackendError, "policy startup failed; removal unconfirmed and reservation retained")
+	}
+	return "", err
 }
 
 func (b *PolicyBackend) reserveCreate(spec ContainerSpec) error {
@@ -207,15 +219,7 @@ func (b *PolicyBackend) createReserved(ctx context.Context, spec ContainerSpec, 
 		}).VerifyLimits(ctx, id, spec)
 	}
 	if err != nil {
-		if id == "" || len(spec.Mounts) != 0 || spec.Standby {
-			return id, backendError(err)
-		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), BackendCallTimeout)
-		defer cancel()
-		if removeErr := b.Remove(cleanup, id); removeErr != nil && !errors.Is(removeErr, ErrNotFound) {
-			return id, errorf(CodeBackendError, "policy startup failed; removal unconfirmed and reservation retained")
-		}
-		return "", backendError(err)
+		return id, backendError(err)
 	}
 	return id, nil
 }

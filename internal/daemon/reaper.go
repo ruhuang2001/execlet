@@ -210,9 +210,7 @@ func RemoveContainers(ctx context.Context, backend Backend, ids []string) []erro
 		slots <- struct{}{}
 		workers.Go(func() {
 			defer func() { <-slots }()
-			call, cancel := backendCtx(ctx)
-			defer cancel()
-			errs[i] = backend.Remove(call, id)
+			errs[i] = backend.Remove(ctx, id)
 		})
 	}
 	workers.Wait()

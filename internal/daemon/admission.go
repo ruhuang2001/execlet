@@ -121,7 +121,7 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 		pool = policy
 		containerID, id = pool.takeReady(ctx, keyOf(spec))
 		if id == "" && ctx.Err() != nil {
-			return Sandbox{}, backendError(ctx.Err())
+			return Sandbox{}, &Error{Code: CodeUnavailable, Message: "sandbox creation interrupted", Err: ctx.Err()}
 		}
 	}
 	if id == "" {

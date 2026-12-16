@@ -41,4 +41,26 @@ func TestFragmentedPrefixReads(t *testing.T) {
 	if end.Next != got.Next+4 || end.ErrNext != 1<<20 || len(end.Stdout)+len(end.Stderr) != 0 {
 		t.Fatalf("wrong truncation cursors: stdout %d, stderr %d", end.Next, end.ErrNext)
 	}
+
+	interleaved := &jobTail{keepPrefix: true}
+	stdout := tailWriter{tail: interleaved}
+	stderr = tailWriter{tail: interleaved, stderr: true}
+	wantOut := bytes.Repeat([]byte("o"), 4097)
+	wantErr := bytes.Repeat([]byte("e"), 4097)
+	for i := range wantOut {
+		if _, err := stdout.Write(wantOut[i : i+1]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stderr.Write(wantErr[i : i+1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var outPage, errPage protocol.Result
+	interleaved.read(protocol.Request{}, &outPage)
+	interleaved.read(protocol.Request{Offset: outPage.Next}, &errPage)
+	if !bytes.Equal(outPage.Stdout, wantOut) || outPage.Next != int64(len(wantOut)) ||
+		!bytes.Equal(errPage.Stderr, wantErr) || errPage.ErrNext != int64(len(wantErr)) {
+		t.Fatalf("fragmented interleaved output was truncated: stdout %d/%d, stderr %d/%d",
+			len(outPage.Stdout), len(wantOut), len(errPage.Stderr), len(wantErr))
+	}
 }

@@ -136,11 +136,12 @@ func TestPrewarmClaimDuringProvisioning(t *testing.T) {
 			t.Fatalf("standby wait = %v", elapsed)
 		}
 		claims := make(chan error, 2)
+		claim := func() {
+			_, err := store.Create(ctx, req)
+			claims <- err
+		}
 		for range 2 {
-			go func() {
-				_, err := store.Create(ctx, req)
-				claims <- err
-			}()
+			go claim()
 		}
 		synctest.Wait()
 		for range 2 {
@@ -151,6 +152,13 @@ func TestPrewarmClaimDuringProvisioning(t *testing.T) {
 		if len(be.IDs()) != 2 || len(store.List()) != 2 || limited.Usage().Sandboxes != 2 {
 			t.Fatal("waiting for a standby leaked a claim or created an extra container")
 		}
+		_, err = store.Delete(ctx, store.List()[0].ID)
+		wantNoError(t, err)
+		synctest.Wait()
+		go claim()
+		synctest.Wait()
+		be.verified <- struct{}{}
+		wantNoError(t, <-claims)
 		for _, sb := range store.List() {
 			_, err = store.Delete(ctx, sb.ID)
 			wantNoError(t, err)

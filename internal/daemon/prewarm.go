@@ -76,9 +76,9 @@ type prewarmBatch struct {
 
 func (b *PolicyBackend) takeReady(ctx context.Context, k prewarmKey) (string, string) {
 	b.mu.Lock()
-	if batch := b.starting[k]; len(b.ready[k]) == 0 && batch != nil && batch.active > 1 {
+	if batch := b.starting[k]; len(b.ready[k]) == 0 && batch != nil {
 		deadline := time.After(100 * time.Millisecond)
-		for len(b.ready[k]) == 0 && batch.active > 0 {
+		for deadline != nil && len(b.ready[k]) == 0 && batch.active > 0 {
 			if batch.next == nil {
 				batch.next = make(chan struct{})
 			}
@@ -88,7 +88,7 @@ func (b *PolicyBackend) takeReady(ctx context.Context, k prewarmKey) (string, st
 			case <-ctx.Done():
 				return "", ""
 			case <-deadline:
-				return "", ""
+				deadline = nil
 			case <-next:
 			}
 			b.mu.Lock()

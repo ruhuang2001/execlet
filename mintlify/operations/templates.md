@@ -102,8 +102,8 @@ How the pool behaves:
 
 - Standby containers count against the budgets **from the start of provisioning**, not from handoff.
 - A request without volume mounts can claim an instance matching image digest, memory, CPU, PID limit, network, and runtime.
-- If the pool is empty while multiple matching instances are starting, a request waits up to 100 ms for a verified instance; one in-flight create does not add this wait.
-- Other misses take the ordinary creation path, subject to quota. The background worker runs at most two creates concurrently.
+- If the pool is empty while a matching instance is starting, a request waits up to 100 ms for a verified instance. Other misses take the ordinary creation path, subject to quota.
+- The worker starts refilling the pool at handoff if quota allows. It runs at most two creates concurrently and checks capacity again after confirmed removal.
 - The pool assigns the sandbox ID, Docker name, and ownership labels when the container is provisioned, and admission claims that identity atomically.
 - The sandbox **lifetime starts at handoff**, not at provisioning. A standby that sits idle does not burn someone's lifetime.
 - Each instance serves one caller and is discarded on deletion, never recycled.

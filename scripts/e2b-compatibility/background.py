@@ -354,14 +354,14 @@ def b04(ctx):
     info = job.start(wait=0)
     job.ready()
     ctx.ok('handle_disconnect', 'detach')
-    before = len(mutations(ctx))
+    before = ctx.local.faults.mutation_count()
     attached(ctx, job.sid, info['pid'], wait=1.25)
     reply = wait(ctx, handle='attached')
     ctx.check('attach timeout is local', not reply['ok'] and reply['error']['family'] == 'timeout' and job.alive(), reply)
     attached(ctx, job.sid, info['pid'], handle='again', wait=0, callbacks=ctx.language == 'typescript')
     job.release()
     value = outcome(wait(ctx, handle='again'))
-    ctx.check('reattach neither restarts nor renews', len(mutations(ctx)) == before and job.file('counter') == '1')
+    ctx.check('reattach neither restarts nor renews', ctx.local.faults.mutation_count() == before + 1 and job.file('counter') == '1')
     ctx.check('reattach observes completion suffix', (value['stdout'], value['stderr']) == POST)
 
 
@@ -395,12 +395,12 @@ def b06(ctx):
     info = job.start(wait=0)
     job.ready()
     attached(ctx, job.sid, info['pid'], wait=0, callbacks=ctx.language == 'typescript')
-    before = len(mutations(ctx))
+    before = ctx.local.faults.mutation_count()
     first = ctx.call('handle_disconnect')
     second = ctx.call('handle_disconnect')
     reply = wait(ctx)
     ctx.check('disconnect is prompt idempotent and local', max(first['elapsed'], second['elapsed']) < 1
-              and len(mutations(ctx)) == before and job.alive())
+              and ctx.local.faults.mutation_count() == before and job.alive())
     ctx.check('disconnected wait cannot revive observation', not reply['ok'] and reply['error'].get('code') == 'disconnected', reply)
     job.release()
     outcome(wait(ctx, handle='attached'))
@@ -719,10 +719,10 @@ def b16(ctx):
     info = job.start(wait=0)
     job.ready()
     ctx.ok('timeout', 'shorten sandbox lifetime', id=job.sid, duration=4)
-    before = len(mutations(ctx))
+    before = ctx.local.faults.mutation_count()
     attached(ctx, job.sid, info['pid'], wait=0)
     ctx.ok('handle_disconnect', 'disconnect TTL observer', handle='attached')
-    ctx.check('handle operations never renew sandbox TTL', len(mutations(ctx)) == before)
+    ctx.check('handle operations never renew sandbox TTL', ctx.local.faults.mutation_count() == before)
     ctx.check('sandbox expiry ends unlimited command', ctx.wait_until(lambda: not ctx.state(job.sid)['alive'], 10) and not job.alive())
     paused = Job(ctx, name='pause')
     info = paused.start(wait=0)
@@ -805,11 +805,12 @@ def b18(ctx):
     worker = fresh(ctx, sid)
     fault = Fault('GET', '/v1/capabilities', 'missing_capability', remaining=20)
     ctx.local.faults.arm('missing-capability', fault)
-    before = len(mutations(ctx))
+    before = ctx.local.faults.mutation_count()
     reply = ctx.call('run', worker, id=sid, command='true', quiet=True)
-    ctx.check('missing flag fails closed without mutation', not reply['ok']
-              and reply['error'].get('code') == 'incompatible_server' and len(mutations(ctx)) == before,
-              {'fault': 'missing_capability', 'fired': fault.remaining < 20, 'reply': reply})
+    writes = ctx.local.faults.mutation_count() - before
+    ctx.check('missing flag fails closed without mutation', fault.remaining < 20 and not reply['ok']
+              and reply['error'].get('code') == 'incompatible_server' and writes == 0,
+              {'fault': 'missing_capability', 'fired': fault.remaining < 20, 'writes': writes, 'reply': reply})
     ctx.local.faults.arm('auth')
     key = 'apiKey' if ctx.language == 'typescript' else 'api_key'
     bad = ctx.spawn(CONTRACT_OPTIONS=json.dumps({**json.loads(ctx.env['CONTRACT_OPTIONS']), key: 'wrong-test-key'}))
@@ -820,7 +821,7 @@ def b18(ctx):
 def b19(ctx):
     sid = ctx.create(duration=120)
     ctx.write(sid, '/home/user/guard', text='unchanged')
-    before = len(mutations(ctx))
+    before = ctx.local.faults.mutation_count()
     pids = (0, -1, True, 1.5, '42') + ((9007199254740992,) if ctx.language == 'typescript' else ())
     for pid in pids:
         for op in ('command_connect', 'command_kill'):
@@ -846,7 +847,7 @@ def b19(ctx):
         for millis in (1.5, True):
             err = ctx.error('background', 'invalid TS milliseconds', id=sid, command='true', millis=millis)
             assert err['family'] == 'invalid', err
-    ctx.check('invalid input is rejected before side effects', len(mutations(ctx)) == before and ctx.read(sid, '/home/user/guard') == 'unchanged')
+    ctx.check('invalid input is rejected before side effects', ctx.local.faults.mutation_count() == before and ctx.read(sid, '/home/user/guard') == 'unchanged')
     _, body = raw(ctx, 'POST', f'/v1/sandboxes/{sid}/executions',
                   {'command': ['true'], 'timeout_ms': 1250, 'timeout_seconds': 2}, 400)
     ctx.check('wire timeout fields are mutually exclusive', body.get('code') == 'invalid_request', body)

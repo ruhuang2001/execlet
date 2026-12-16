@@ -282,8 +282,12 @@ def main():
             stopped_path, _ = create(timeout_seconds=30, timeout_action="pause")
             request(daemon, "POST", stopped_path + "/pause")
             request(daemon, "PATCH", stopped_path, {"extend_seconds": 40})
-            due_pause_path, due_pause_initial = create(timeout_seconds=1, timeout_action="pause")
+            rejected_path, rejected = create(timeout_action="pause")
+            rejected_container, = daemon.owned(rejected["id"])
+            due_pause_path, _ = create(timeout_action="pause")
             expired_path, expired = create(timeout_seconds=60)
+            request(daemon, "PATCH", rejected_path, {"timeout_seconds": 1})
+            due_pause_initial = request(daemon, "PATCH", due_pause_path, {"timeout_seconds": 1})
             overdue = request(daemon, "PATCH", expired_path, {"timeout_seconds": 1})
             daemon.stop(crash=True)
             pause_deadline = datetime.fromisoformat(
@@ -293,7 +297,12 @@ def main():
                 overdue["expires_at"].replace("Z", "+00:00")
             ).timestamp()
             time.sleep(max(0, max(expire_at, pause_deadline) - time.time()) + 0.05)
+            proxy.reject_pause_id = rejected_container
             daemon.start()
+            assert proxy.reject_pause_id is None, "recovery did not try to pause the expired sandbox"
+            rejected_record = request(daemon, "GET", rejected_path)
+            assert rejected_record["state"] == "killed" and rejected_record["kill_reason"] == "evicted"
+            assert daemon.owned(rejected["id"]) == []
             expired_record = request(daemon, "GET", expired_path)
             assert (
                 expired_record["state"] == "killed" and expired_record["kill_reason"] == "timeout"
@@ -310,6 +319,7 @@ def main():
             assert resumed["expires_at"] == saved["expires_at"]
             result["restart_lifetimes"] = {
                 "expired_reason": expired_record["kill_reason"],
+                "rejected_pause_reason": rejected_record["kill_reason"],
                 "expired_pause_action": due_pause["state"],
                 "paused_kill_deadline": restored["expires_at"],
                 "paused_interval_seconds": stopped["timeout_seconds"],

@@ -92,7 +92,7 @@ func (s *server) dispatch(kind byte, r protocol.Request) (protocol.Result, error
 	}
 	s.mu.Lock()
 	j := s.jobs[r.ID]
-	if r.Op == "start" && j == nil {
+	if (r.Op == "start" || r.Op == "start-native") && j == nil {
 		var err error
 		j, err = s.start(r, kind == 'P')
 		if err != nil {
@@ -143,7 +143,7 @@ func (s *server) dispatch(kind byte, r protocol.Request) (protocol.Result, error
 	defer j.mu.Unlock()
 	result := protocol.Result{PID: j.pid, Done: j.done, ExitCode: j.exit, Reason: j.reason}
 	switch r.Op {
-	case "start", "forget", "status":
+	case "start", "start-native", "forget", "status":
 	case "cancel":
 		if r.CancelGraceNS < 0 || j.recoveryToken == "" {
 			return result, &protocol.Error{Code: "invalid_state", Message: "invalid durable cancellation"}
@@ -205,9 +205,15 @@ func (s *server) start(r protocol.Request, terminal bool) (*job, error) {
 		return nil, errors.New("empty guest command")
 	}
 	id := s.identity
-	args := append([]string{"run", cmp.Or(r.Dir, id.Dir, "/")}, r.Command...)
-	cmd := exec.CommandContext(context.Background(), protocol.Binary, args...)
-	cmd.WaitDelay = time.Second
+	var cmd *exec.Cmd
+	if r.Op == "start-native" {
+		cmd = exec.CommandContext(context.Background(), "/bin/sh", r.Command[1:]...)
+		cmd.Dir = id.Dir
+	} else {
+		args := append([]string{"run", cmp.Or(r.Dir, id.Dir, "/")}, r.Command...)
+		cmd = exec.CommandContext(context.Background(), protocol.Binary, args...)
+		cmd.WaitDelay = time.Second
+	}
 	cmd.Env = append(os.Environ(), "HOME="+id.Home)
 	if terminal && os.Getenv("TERM") == "" {
 		cmd.Env = append(cmd.Env, "TERM=xterm-256color")
@@ -243,16 +249,27 @@ func (s *server) start(r protocol.Request, terminal bool) (*job, error) {
 		go func() { defer close(readDone); _, _ = io.Copy(&j.stdout, f) }()
 	} else {
 		cmd.Stdout, cmd.Stderr = &j.stdout, &j.stderr
-		if r.OutputTail || r.RecoveryToken != "" {
+		if r.OutputTail || r.RecoveryToken != "" || r.Op == "start-native" {
 			j.tail = &jobTail{changed: j.changed, keepPrefix: !r.OutputTail}
 			cmd.Stdout, cmd.Stderr = tailWriter{j.tail, false}, tailWriter{j.tail, true}
 		}
-		cmd.Stdin = strings.NewReader(r.Stdin)
+		if r.Op != "start-native" {
+			cmd.Stdin = strings.NewReader(r.Stdin)
+		}
 		if err := cmd.Start(); err != nil {
 			return nil, err
 		}
 	}
 	j.pid = cmd.Process.Pid
+	if r.Op == "start-native" {
+		go func() {
+			err := cmd.Wait()
+			j.mu.Lock()
+			defer j.mu.Unlock()
+			j.finish(cmd, readDone, err)
+		}()
+		return j, nil
+	}
 	timeout := time.Duration(r.TimeoutMS) * time.Millisecond
 	if !r.RecoveryDeadline.IsZero() {
 		timeout = max(time.Nanosecond, time.Until(r.RecoveryDeadline))
@@ -355,7 +372,11 @@ func (j *job) wait(cmd *exec.Cmd, readDone chan struct{}, timeout, grace time.Du
 		time.Sleep(10 * time.Millisecond)
 	}
 	j.mu.Lock()
-	err := cmd.Wait()
+	defer j.mu.Unlock()
+	j.finish(cmd, readDone, cmd.Wait())
+}
+
+func (j *job) finish(cmd *exec.Cmd, readDone chan struct{}, err error) {
 	if j.tail != nil {
 		j.tail.flush()
 	}
@@ -381,7 +402,6 @@ func (j *job) wait(cmd *exec.Cmd, readDone chan struct{}, timeout, grace time.Du
 	case j.changed <- struct{}{}:
 	default:
 	}
-	j.mu.Unlock()
 }
 
 func (j *job) input(data []byte) error {

@@ -13,6 +13,8 @@ import (
 	"github.com/ruhuang2001/execlet/internal/guestprotocol"
 )
 
+var errNativeUnsupported = errors.New("guest does not support native execution")
+
 type guestProcess struct {
 	g                          *guestSession
 	id                         string
@@ -24,25 +26,29 @@ type guestProcess struct {
 	token                      string
 	stdoutOffset, stderrOffset int64
 	ordered                    bool
+	native                     bool
 	once                       sync.Once
 }
 
-func (b *Backend) execGuest(ctx context.Context, g *guestSession, spec daemon.ExecSpec) (daemon.Process, error) {
+func (b *Backend) execGuest(ctx context.Context, g *guestSession, spec daemon.ExecSpec, files *execFiles) (daemon.Process, error) {
 	id := spec.ExecutionID
 	if id == "" {
 		id = rand.Text()
 	}
-	reader := g.reader(id)
-	var hello protocol.Result
-	if err := reader.call(ctx, 'H', protocol.Request{}, &hello); err != nil {
-		g.closeReader(id)
-		return nil, errors.Join(daemon.ErrStartNotSent, err)
-	}
-	if spec.RecoveryToken != "" && (!hello.Recoverable || hello.Version != protocol.Version) {
-		g.closeReader(id)
-		return nil, &daemon.Error{Code: daemon.CodeInvalidState, Message: "guest agent does not support durable executions"}
-	}
 	req := protocol.Request{ID: id, Op: "start", OutputTail: spec.OutputTail, Command: spec.Command, Env: spec.Env, Dir: spec.Dir, Stdin: spec.Stdin, RecoveryToken: spec.RecoveryToken}
+	if files != nil {
+		req.Op = "start-native"
+	} else {
+		var hello protocol.Result
+		if err := g.reader(id).call(ctx, 'H', protocol.Request{}, &hello); err != nil {
+			g.closeReader(id)
+			return nil, errors.Join(daemon.ErrStartNotSent, err)
+		}
+		if spec.RecoveryToken != "" && (!hello.Recoverable || hello.Version != protocol.Version) {
+			g.closeReader(id)
+			return nil, &daemon.Error{Code: daemon.CodeInvalidState, Message: "guest agent does not support durable executions"}
+		}
+	}
 	if spec.TimeoutMS != nil {
 		req.TimeoutMS = *spec.TimeoutMS
 	}
@@ -54,6 +60,9 @@ func (b *Backend) execGuest(ctx context.Context, g *guestSession, spec daemon.Ex
 	if attempted, err := g.exchange(ctx, 'C', req, &result); err != nil {
 		if !attempted {
 			g.closeReader(id)
+			if files != nil && errors.Is(err, protocol.ErrFrameTooLarge) {
+				return nil, errNativeUnsupported
+			}
 			return nil, errors.Join(daemon.ErrStartNotSent, err)
 		}
 		if _, known := errors.AsType[*daemon.Error](err); known {
@@ -75,14 +84,18 @@ func (b *Backend) execGuest(ctx context.Context, g *guestSession, spec daemon.Ex
 			return nil, errors.Join(daemon.ErrStartUnconfirmed, err)
 		}
 	}
-	p := newGuestProcess(g, id, spec.RecoveryToken, result.PID, 0, 0, spec.OutputTail)
+	p := newGuestProcess(g, id, spec.RecoveryToken, result.PID, 0, 0, spec.OutputTail || files != nil)
+	p.native = files != nil
 	p.observe()
+	if files != nil {
+		return &process{b: b, execFiles: files, guest: p, stdout: p.stdout, stderr: p.stderr}, nil
+	}
 	return p, nil
 }
 
-func newGuestProcess(g *guestSession, id, token string, pid int, stdoutOffset, stderrOffset int64, tail bool) *guestProcess {
+func newGuestProcess(g *guestSession, id, token string, pid int, stdoutOffset, stderrOffset int64, ordered bool) *guestProcess {
 	return &guestProcess{g: g, id: id, token: token, pid: pid, stdoutOffset: stdoutOffset, stderrOffset: stderrOffset,
-		ordered: tail || token != "", stdout: newBufferedStream(), stderr: newBufferedStream(), done: make(chan struct{})}
+		ordered: ordered || token != "", stdout: newBufferedStream(), stderr: newBufferedStream(), done: make(chan struct{})}
 }
 
 func (b *Backend) Reattach(ctx context.Context, containerID, executionID, token string, pid int, stdoutOffset, stderrOffset int64, outputTail bool) (daemon.Process, error) {
@@ -133,10 +146,17 @@ func (p *guestProcess) follow() {
 	defer close(p.done)
 	defer func() { _ = p.stdout.Close() }()
 	defer func() { _ = p.stderr.Close() }()
-	reader := p.g.reader(p.id)
 	defer p.g.closeReader(p.id)
+	const shortWaitMS = 3
+	reader := p.g
 	req := protocol.Request{ID: p.id, Op: "read", WaitMS: 750, RecoveryToken: p.token, Offset: p.stdoutOffset, ErrOffset: p.stderrOffset}
+	if p.native {
+		req.WaitMS = shortWaitMS
+	} else {
+		reader = p.g.reader(p.id)
+	}
 	idleDelay := time.Millisecond
+	retried := false
 	for {
 		var result protocol.Result
 		err := reader.call(context.Background(), 'C', req, &result)
@@ -145,14 +165,21 @@ func (p *guestProcess) follow() {
 			state, livenessErr := p.g.b.Liveness(check, p.g.id)
 			stop()
 			if livenessErr == nil && state == daemon.LivenessPaused {
+				retried = false
 				time.Sleep(100 * time.Millisecond)
 				continue
 			}
-			if err = reader.call(context.Background(), 'C', req, &result); err != nil {
+			if p.native && reader != p.g {
+				p.g.closeReader(p.id)
+				reader, req.WaitMS = p.g, 0
+			} else if retried {
 				p.err = errors.Join(daemon.ErrGuestLost, err)
 				return
 			}
+			retried = true
+			continue
 		}
+		retried = false
 		outEnd := req.Offset + int64(len(result.Stdout))
 		errEnd := req.ErrOffset + int64(len(result.Stderr))
 		if result.Next > outEnd || result.ErrNext > errEnd {
@@ -183,6 +210,10 @@ func (p *guestProcess) follow() {
 			return
 		}
 		if len(result.Stdout) == 0 && len(result.Stderr) == 0 && !result.Done {
+			if req.WaitMS == shortWaitMS && idleDelay >= 4*time.Millisecond {
+				reader = p.g.reader(p.id)
+				req.WaitMS = 750
+			}
 			time.Sleep(idleDelay)
 			idleDelay = min(25*time.Millisecond, 2*idleDelay)
 		} else {

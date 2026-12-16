@@ -23,9 +23,6 @@ func (c *Client) ImageInspect(ctx context.Context, image string) (ImageInfo, err
 	return out, err
 }
 
-func (c *Client) ExecStartDetached(ctx context.Context, execID string) error {
-	return c.postJSON(ctx, "/exec/"+execID+"/start", nil, execStart{Detach: true}, nil)
-}
 func (c *Client) ExecAttach(ctx context.Context, containerID string, cfg ExecConfig, tty bool) (io.ReadWriteCloser, error) {
 	cfg.AttachStdin, cfg.AttachStdout, cfg.AttachStderr, cfg.Tty = true, true, true, tty
 	id, err := c.execCreate(ctx, containerID, cfg)

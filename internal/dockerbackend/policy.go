@@ -32,7 +32,7 @@ func (b *Backend) VerifyLimits(ctx context.Context, id string, spec daemon.Conta
 	var f []string
 	if h.Runtime == "runsc" {
 		f, err = b.runscLimits(ctx, id, value)
-	} else {
+	} else if value.State.Paused || !b.guest(id).tryControl(ctx, "limits", "", &f) {
 		var data []byte
 		data, err = b.capture(ctx, id, []string{"sh", "-c", "set -eu; cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/pids.max /sys/fs/cgroup/cpu.max; ls /sys/class/net"})
 		f = strings.Fields(string(data))

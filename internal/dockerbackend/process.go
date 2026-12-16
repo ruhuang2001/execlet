@@ -13,6 +13,7 @@ import (
 type process struct {
 	*execFiles
 	b            *Backend
+	guest        *guestProcess
 	controlToken string
 	guestPID     int
 
@@ -34,6 +35,11 @@ func (p *process) Stdout() io.Reader { return p.stdout }
 func (p *process) Stderr() io.Reader { return p.stderr }
 
 func (p *process) Wait() (int, error) {
+	if p.guest != nil {
+		code, err := p.guest.Wait()
+		p.b.cleanupAfterExit(p.execFiles)
+		return code, err
+	}
 	<-p.done
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

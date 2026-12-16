@@ -40,6 +40,10 @@ func (f *execFiles) remove(ctx context.Context, b *Backend) error {
 		if !ok || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
 			return nil
 		}
+		var removed bool
+		if !f.managed && f.stdinDir == "" && b.guest(f.containerID).tryControl(ctx, "cleanup", name, &removed) && removed {
+			return nil
+		}
 		cmd = append(cmd, f.pidPath)
 		if f.managed {
 			for _, suffix := range []string{".result", ".sock", ".tmp", ".result.tmp"} {

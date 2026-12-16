@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/ruhuang2001/execlet/internal/guestprotocol"
+	"golang.org/x/sys/unix"
 )
 
 func main() {
@@ -29,29 +30,22 @@ func run(args []string) error {
 	}
 	switch args[0] {
 	case "identity":
-		groups, err := os.Getgroups()
+		identity, err := processIdentity()
 		if err != nil {
 			return err
-		}
-		identity := protocol.Identity{UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Home: os.Getenv("HOME")}
-		identity.Dir, err = os.Getwd()
-		if err != nil {
-			return err
-		}
-		for _, g := range groups {
-			identity.Groups = append(identity.Groups, uint32(g))
 		}
 		return json.MarshalWrite(os.Stdout, identity)
 	case "daemon":
 		f := flag.NewFlagSet("daemon", flag.ContinueOnError)
 		path := f.String("socket", protocol.Socket, "control socket")
-		identity := f.String("identity", "", "workload identity")
+		inherit := f.Bool("inherit-identity", false, "use the image's default root identity")
 		filtered := f.Bool("filtered", false, "start loopback proxy")
 		if err := f.Parse(args[1:]); err != nil {
 			return err
 		}
-		var id protocol.Identity
-		if err := json.Unmarshal([]byte(*identity), &id); err != nil {
+		runtime.GOMAXPROCS(1)
+		id, err := initialIdentity(*inherit)
+		if err != nil {
 			return err
 		}
 		if *filtered {
@@ -59,7 +53,6 @@ func run(args []string) error {
 				return err
 			}
 		}
-		runtime.GOMAXPROCS(1)
 		return serve(*path, id)
 	case "verify-volume-mounts":
 		return verifyVolumeMounts(args[1:])
@@ -101,7 +94,58 @@ func run(args []string) error {
 	}
 	return errors.New("unknown guest subcommand")
 }
-func serve(path string, id protocol.Identity) error {
+
+func processIdentity() (protocol.Identity, error) {
+	groups, err := os.Getgroups()
+	if err != nil {
+		return protocol.Identity{}, err
+	}
+	identity := protocol.Identity{UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Home: os.Getenv("HOME")}
+	identity.Dir, err = os.Getwd()
+	if err != nil {
+		return protocol.Identity{}, err
+	}
+	for _, group := range groups {
+		identity.Groups = append(identity.Groups, uint32(group))
+	}
+	return identity, nil
+}
+
+func controlPipe(f *os.File) (*os.File, error) {
+	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), "control"), nil
+}
+
+func initialIdentity(inherit bool) (protocol.Identity, error) {
+	kind, raw, err := protocol.Read(os.Stdin)
+	if err != nil {
+		return protocol.Identity{}, err
+	}
+	var req protocol.Request
+	if err := json.Unmarshal(raw, &req); err != nil || kind != 'H' || req.Op != "init" {
+		return protocol.Identity{}, errors.New("expected guest initialization")
+	}
+	if inherit && req.Identity == nil && os.Getuid() == 0 {
+		return processIdentity()
+	}
+	if inherit || req.Identity == nil || req.Identity.Dir == "" {
+		return protocol.Identity{}, errors.New("invalid workload identity")
+	}
+	return *req.Identity, nil
+}
+
+func hello() protocol.Result {
+	return protocol.Result{Version: protocol.Version, Recoverable: true, ExecControl: true, NativeExec: true}
+}
+
+func serve(path string, identity protocol.Identity) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -117,19 +161,49 @@ func serve(path string, id protocol.Identity) error {
 	if err := os.Chmod(path, 0600); err != nil {
 		return err
 	}
-	s := &server{identity: id, jobs: make(map[string]*job)}
+	reply := hello()
+	for _, name := range []string{dir, path} {
+		entry, err := stat(name)
+		if err != nil {
+			return err
+		}
+		reply.ControlFiles = append(reply.ControlFiles, entry)
+	}
+	in, err := controlPipe(os.Stdin)
+	if err != nil {
+		return err
+	}
+	out, err := controlPipe(os.Stdout)
+	if err != nil {
+		_ = in.Close()
+		return err
+	}
+	if err := protocol.Write(out, 'h', reply); err != nil {
+		_ = in.Close()
+		_ = out.Close()
+		return err
+	}
+	s := &server{identity: identity, jobs: make(map[string]*job)}
+	go func() {
+		defer func() { _ = in.Close() }()
+		defer func() { _ = out.Close() }()
+		s.handle(in, out)
+	}()
 	for {
 		c, err := socket.Accept()
 		if err != nil {
 			return err
 		}
-		go s.handle(c)
+		go func() {
+			defer func() { _ = c.Close() }()
+			s.handle(c, c)
+		}()
 	}
 }
-func (s *server) handle(c net.Conn) {
-	defer func() { _ = c.Close() }()
+
+func (s *server) handle(r io.Reader, w io.Writer) {
 	for {
-		kind, raw, err := protocol.ReadRequest(c)
+		kind, raw, err := protocol.ReadRequest(r)
 		if err != nil {
 			return
 		}
@@ -140,13 +214,15 @@ func (s *server) handle(c net.Conn) {
 		var value any
 		switch kind {
 		case 'H':
-			value = protocol.Result{Version: protocol.Version, Recoverable: true}
+			value = hello()
+		case 'D':
+			value, err = s.execControl(req)
 		case 'S':
 			value, err = stat(req.Path)
 		case 'L':
 			entries, listErr := list(req.Path, req.After, req.Limit)
 			if listErr == nil && req.Op == "frames" {
-				if writeListFrames(c, entries, false) != nil {
+				if writeListFrames(w, entries, false) != nil {
 					return
 				}
 				continue
@@ -165,10 +241,10 @@ func (s *server) handle(c net.Conn) {
 					reply.Code = "not_found"
 				}
 			}
-			if protocol.Write(c, 'e', reply) != nil {
+			if protocol.Write(w, 'e', reply) != nil {
 				return
 			}
-		} else if protocol.Write(c, protocol.ResponseType(kind), value) != nil {
+		} else if protocol.Write(w, protocol.ResponseType(kind), value) != nil {
 			return
 		}
 	}

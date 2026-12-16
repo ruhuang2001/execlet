@@ -23,6 +23,7 @@ type Identity struct {
 	Home   string
 }
 type Request struct {
+	Identity         *Identity `json:",omitempty"`
 	RecoveryToken    string    `json:",omitempty"`
 	Challenge        string    `json:",omitempty"`
 	RecoveryDeadline time.Time `json:",omitzero"`
@@ -45,18 +46,21 @@ type Request struct {
 	Rows, Cols       uint16
 }
 type Result struct {
-	Recoverable bool   `json:",omitzero"`
-	Proof       []byte `json:",omitempty"`
-	ErrNext     int64  `json:",omitzero"`
-	Version     int
-	PID         int
-	Done        bool
-	ExitCode    int
-	Reason      string
-	Stdout      []byte
-	Stderr      []byte
-	Next        int64
-	Signaled    bool
+	Recoverable  bool        `json:",omitzero"`
+	ExecControl  bool        `json:",omitzero"`
+	NativeExec   bool        `json:",omitzero"`
+	ControlFiles []FileEntry `json:",omitempty"`
+	Proof        []byte      `json:",omitempty"`
+	ErrNext      int64       `json:",omitzero"`
+	Version      int
+	PID          int
+	Done         bool
+	ExitCode     int
+	Reason       string
+	Stdout       []byte
+	Stderr       []byte
+	Next         int64
+	Signaled     bool
 }
 
 func RecoveryProof(token, challenge string) []byte {

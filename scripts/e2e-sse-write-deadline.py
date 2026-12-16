@@ -375,7 +375,9 @@ def main():
             shutdown_response.close()
             shutdown_conn.close()
             result["shutdown_closed_idle_stream"] = {"bytes_before_close": len(shutdown_bytes)}
-            result["remaining_owned_containers"] = daemon.owned()
+            remaining = daemon.owned()
+            assert not remaining, f"daemon left owned containers after shutdown: {remaining}"
+            result["remaining_owned_containers"] = remaining
 
 
 if __name__ == "__main__":

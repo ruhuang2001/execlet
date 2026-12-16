@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -38,6 +40,11 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 	standbys, err := j.readStandbyIntents(entries, records.sandboxIDs, records.containers)
 	if err != nil {
 		return err
+	}
+	if len(sandboxes) > 0 {
+		if err := j.syncDirectory(); err != nil {
+			return fmt.Errorf("sync recovered manifests: %w", err)
+		}
 	}
 	owned, err := backend.Owned(ctx, j.owner)
 	if err != nil {
@@ -197,9 +204,16 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 			if sb.killReason == nil {
 				sb.killReason = new(KillEvicted)
 			}
+		}
+		if len(value.Env) == 0 {
+			value.Env = nil
+		}
+		if !reflect.DeepEqual(value, sb.manifestLocked("")) {
 			if err := s.saveSandboxLocked(sb); err != nil {
 				return err
 			}
+		}
+		if unsafe {
 			if pendingVolume {
 				err := s.resolveVolumeCreate(ctx, sb)
 				pendingVolume = errors.Is(err, ErrCreateUnconfirmed)
@@ -231,17 +245,14 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 		delete(ownedSet, sb.container)
 		s.byID[sb.id] = sb
 		s.order = append(s.order, sb)
-		if err := s.saveSandboxLocked(sb); err != nil {
-			return err
-		}
 	}
 	for _, intent := range standbys {
 		if err := s.restoreStandby(ctx, intent, ownedSet); err != nil {
 			return fmt.Errorf("restore standby %s: %w", intent.SandboxID, err)
 		}
 	}
-	for id := range ownedSet {
-		if err := s.backend.Remove(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
+	for _, err := range RemoveContainers(ctx, s.backend, slices.Collect(maps.Keys(ownedSet))) {
+		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
 	}
@@ -287,7 +298,7 @@ func (s *Sandboxes) DrainPersistent(ctx context.Context) {
 			}
 			if len(active) > 0 {
 				_ = s.killLocked(sb, KillRequested)
-			} else {
+			} else if sb.dirty {
 				_ = s.saveSandboxLocked(sb)
 			}
 			container := sb.container

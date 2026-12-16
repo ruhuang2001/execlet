@@ -119,7 +119,10 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 	var pool *PolicyBackend
 	if policy, ok := s.backend.(*PolicyBackend); ok && len(opts.mounts) == 0 && len(policy.targets) > 0 && policy.policy.allowsImage(spec.Image) {
 		pool = policy
-		containerID, id = pool.takeReady(keyOf(spec))
+		containerID, id = pool.takeReady(ctx, keyOf(spec))
+		if id == "" && ctx.Err() != nil {
+			return Sandbox{}, backendError(ctx.Err())
+		}
 	}
 	if id == "" {
 		id = newID("sbx_")

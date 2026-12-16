@@ -243,25 +243,32 @@ func (s *Sandboxes) saveSandboxExceptLocked(sb *sandbox, omit string) error {
 	if s.journal == nil || sb.forgotten {
 		return nil
 	}
+	if err := s.journal.write(sb.id+".json", sb.manifestLocked(omit)); err != nil {
+		return errorf(CodeUnavailable, "cannot persist sandbox state")
+	}
+	sb.dirty = false
+	return nil
+}
+
+func (sb *sandbox) manifestLocked(omit string) storedSandbox {
 	ids := make([]string, 0, len(sb.executions))
 	for _, ex := range sb.executions {
 		if ex.id != omit {
 			ids = append(ids, ex.id)
 		}
 	}
-	terminalIDs := []string{}
+	var terminalIDs []string
 	for id, running := range sb.terminals {
 		if running {
 			terminalIDs = append(terminalIDs, id)
 		}
 	}
 	slices.Sort(terminalIDs)
-	err := s.journal.write(sb.id+".json", storedSandbox{VolumeCreatePhase: sb.volumeCreatePhase, TerminalIDs: terminalIDs, Version: 1, Sandbox: sb.snapshot(), Container: sb.container, Env: sb.opts.env, LastActivity: sb.lastActivity, Executions: ids, HasTerminals: len(terminalIDs) > 0})
-	if err != nil {
-		return errorf(CodeUnavailable, "cannot persist sandbox state")
+	return storedSandbox{
+		Version: 1, Sandbox: sb.snapshot(), Container: sb.container, Env: sb.opts.env,
+		VolumeCreatePhase: sb.volumeCreatePhase, LastActivity: sb.lastActivity, Executions: ids,
+		TerminalIDs: terminalIDs, HasTerminals: len(terminalIDs) > 0,
 	}
-	sb.dirty = false
-	return nil
 }
 
 func (s *Sandboxes) forgetExecution(sb *sandbox, ex *execution) error {

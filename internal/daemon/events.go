@@ -40,6 +40,7 @@ type eventLog struct {
 	complete                   bool
 	stdout                     strings.Builder
 	stderr                     strings.Builder
+	stdoutSkip, stderrSkip     int
 	indexed                    int
 	onFirstOutput              func()
 	metrics                    *metrics
@@ -48,12 +49,14 @@ type eventLog struct {
 }
 
 func newEventLog() *eventLog {
-	return &eventLog{changed: make(chan struct{})}
+	return &eventLog{}
 }
 
 func (l *eventLog) notifyLocked() {
-	close(l.changed)
-	l.changed = make(chan struct{})
+	if l.changed != nil {
+		close(l.changed)
+		l.changed = nil
+	}
 }
 
 func (l *eventLog) appendOutput(kind EventType, chunk []byte) {
@@ -124,8 +127,14 @@ func (l *eventLog) dropOutputLocked(i int) {
 	switch ev.Type {
 	case EventStdout:
 		l.stdoutOffset += int64(len(ev.Data))
+		if i < l.indexed {
+			l.stdoutSkip += len(ev.Data)
+		}
 	case EventStderr:
 		l.stderrOffset += int64(len(ev.Data))
+		if i < l.indexed {
+			l.stderrSkip += len(ev.Data)
+		}
 	default:
 		return
 	}
@@ -142,7 +151,15 @@ func (l *eventLog) markPrefixLocked(first int) {
 	l.events = l.events[first-1:]
 	l.events[0] = Event{ID: marker, Type: EventTruncated, LimitBytes: MaxOutputBytes}
 	l.truncated = true
-	l.indexed = 0
+	if l.indexed <= first || l.stdoutSkip+l.stderrSkip >= MaxOutputBytes/8 {
+		l.resetOutputLocked()
+	} else {
+		l.indexed -= first - 1
+	}
+}
+
+func (l *eventLog) resetOutputLocked() {
+	l.indexed, l.stdoutSkip, l.stderrSkip = 0, 0, 0
 	l.stdout.Reset()
 	l.stderr.Reset()
 }
@@ -293,12 +310,15 @@ func (l *eventLog) wait(ctx context.Context, after uint64) ([]Event, bool, error
 			return nil, false, err
 		}
 		events, done := l.eventsAfterLocked(after)
-		ch := l.changed
-		l.mu.Unlock()
-
 		if len(events) > 0 || done {
+			l.mu.Unlock()
 			return events, done, nil
 		}
+		if l.changed == nil {
+			l.changed = make(chan struct{})
+		}
+		ch := l.changed
+		l.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return nil, false, ctx.Err()
@@ -338,6 +358,10 @@ func (l *eventLog) outputLocked() (stdout, stderr string, truncated bool) {
 				stderrBytes += len(ev.Data)
 			}
 		}
+		if l.keepTail && l.truncated && !l.complete {
+			stdoutBytes += stdoutBytes / 8
+			stderrBytes += stderrBytes / 8
+		}
 		l.stdout.Grow(stdoutBytes)
 		l.stderr.Grow(stderrBytes)
 	}
@@ -350,7 +374,7 @@ func (l *eventLog) outputLocked() (stdout, stderr string, truncated bool) {
 		}
 	}
 	l.indexed = len(l.events)
-	return l.stdout.String(), l.stderr.String(), l.truncated
+	return l.stdout.String()[l.stdoutSkip:], l.stderr.String()[l.stderrSkip:], l.truncated
 }
 
 func (l *eventLog) lastEventID() uint64 {

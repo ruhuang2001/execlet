@@ -67,7 +67,7 @@ func (b *Backend) execGuest(ctx context.Context, g *guestSession, spec daemon.Ex
 		}
 		if _, known := errors.AsType[*daemon.Error](err); known {
 			g.closeReader(id)
-			return nil, err
+			return nil, errors.Join(daemon.ErrStartRejected, err)
 		}
 		if spec.RecoveryToken != "" {
 			g.closeReader(id)

@@ -18,13 +18,43 @@ function report(path) {
   for (const declaration of source.statements) {
     if (ts.isEmptyStatement(declaration)) continue;
     if (ts.isExportDeclaration(declaration)) {
-      for (const item of declaration.exportClause.elements) add(item.name.text, print(item));
+      if (!declaration.exportClause) {
+        throw new Error('Unsupported star re-export in ' + path + '\n' + print(declaration));
+      }
+      if (ts.isNamedExports(declaration.exportClause)) {
+        for (const item of declaration.exportClause.elements) add(item.name.text, print(item));
+      } else {
+        add(declaration.exportClause.name.text, print(declaration));
+      }
+      continue;
+    }
+    if (ts.isExportAssignment(declaration)) {
+      add(declaration.isExportEquals ? 'export=' : 'default', print(declaration));
+      continue;
+    }
+    if (ts.isNamespaceExportDeclaration(declaration)) {
+      add('namespace:' + declaration.name.text, print(declaration));
+      continue;
+    }
+    if (ts.isVariableStatement(declaration)) {
+      const flags = declaration.declarationList.flags;
+      const keyword = flags & ts.NodeFlags.Const ? 'const' : flags & ts.NodeFlags.Let ? 'let' : 'var';
+      const modifiers = declaration.modifiers?.map(print).join(' ');
+      for (const item of declaration.declarationList.declarations) {
+        if (!ts.isIdentifier(item.name)) {
+          throw new Error('Unsupported API variable in ' + path + '\n' + print(item));
+        }
+        add(item.name.text, `${modifiers ? modifiers + ' ' : ''}${keyword} ${print(item)};`);
+      }
       continue;
     }
     const name = declaration.name?.text;
     if (!name) throw new Error('Unsupported API declaration in ' + path + '\n' + print(declaration));
     if (ts.isClassDeclaration(declaration) || ts.isInterfaceDeclaration(declaration) || ts.isEnumDeclaration(declaration)) {
-      const head = print(declaration).split('{')[0].trim();
+      const head = source.text
+        .slice(declaration.getStart(source), declaration.members.pos)
+        .replace(/\s*\{\s*$/, '')
+        .trim();
       add(name, head);
       if (ts.isInterfaceDeclaration(declaration)) interfaces.add(name);
       for (const member of declaration.members) {

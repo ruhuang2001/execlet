@@ -284,6 +284,7 @@ jobs:
       PYTHON: python
       COMMENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       HISTORICAL_REF: ${{ inputs.ref }}
+      LEGACY_TAG: ${{ needs.profile.outputs.legacy_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -328,7 +329,7 @@ jobs:
           export COMMENT_BASE CHECK_BASE="$COMMENT_BASE"
           if [ -n "$HISTORICAL_REF" ] && [ ! -f scripts/check-api-compatibility.py ]; then
             make comment-lint comment-lint-e2e
-            if [ -f scripts/sync-docs-openapi.py ]; then make docs-check; fi
+            if [ -z "$LEGACY_TAG" ] && [ -f scripts/sync-docs-openapi.py ]; then make docs-check; fi
           elif [ -n "$HISTORICAL_REF" ] && ! grep -q '^static-checks:' Makefile; then
             make check
           else

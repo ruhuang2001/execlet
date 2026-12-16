@@ -356,17 +356,35 @@ def main():
             response.close()
             stalled.close()
 
+            request(daemon, "DELETE", other + "?purge=true")
+            request(daemon, "DELETE", base + "?purge=true")
+            result["scenarios_cleaned_before_shutdown"] = 2
+
+            shutdown_sandbox = request(
+                daemon,
+                "POST",
+                "/v1/sandboxes",
+                {
+                    "image": args.image,
+                    "network": "none",
+                    "memory_mb": 64,
+                    "pids_limit": 64,
+                    "timeout_seconds": 120,
+                },
+                expected=201,
+            )
+            shutdown_base = "/v1/sandboxes/" + shutdown_sandbox["id"]
             shutdown_terminal = request(
                 daemon,
                 "POST",
-                base + "/terminals",
+                shutdown_base + "/terminals",
                 {
                     "command": ["/bin/sh"],
                 },
                 expected=201,
             )["terminal_id"]
             shutdown_conn, shutdown_response = open_sse(
-                daemon, base + "/terminals/" + shutdown_terminal + "/events"
+                daemon, shutdown_base + "/terminals/" + shutdown_terminal + "/events"
             )
             daemon.stop()
             shutdown_conn.sock.settimeout(5)

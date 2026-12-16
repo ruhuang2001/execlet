@@ -38,7 +38,8 @@ if ! [ -x "$tool_bin/shellcheck" ] || ! "$tool_bin/shellcheck" --version | grep 
       checksum=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588
       ;;
     *)
-      echo "unsupported ShellCheck host $(uname -s)-$(uname -m)" >&2; exit 1
+      echo "unsupported ShellCheck host $(uname -s)-$(uname -m)" >&2
+      exit 1
       ;;
   esac
   download_dir=$(mktemp -d)

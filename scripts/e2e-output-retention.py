@@ -197,6 +197,7 @@ def main():
                 )
             request("POST", base + "/executions", {"command": ["sleep", "30"]})
             assert request("DELETE", base + "?purge=true")["state"] == "killed"
+            assert "execlet_retained_output_bytes 0" in request("GET", "/metrics", raw=True).splitlines()
             stop(daemon)
             daemon = start()
             assert all(

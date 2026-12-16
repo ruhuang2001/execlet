@@ -164,7 +164,8 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 	})
 	cancel()
 	startErr := err
-	knownRejection := errors.Is(err, ErrStartNotSent) || CodeOf(err) == CodeInvalidState || CodeOf(err) == CodePayloadTooLarge
+	knownRejection := errors.Is(err, ErrStartNotSent) || errors.Is(err, ErrStartRejected) ||
+		CodeOf(err) == CodeInvalidState || CodeOf(err) == CodePayloadTooLarge
 	if err != nil && proc == nil && knownRejection && !errors.Is(err, ErrStartUnconfirmed) {
 		if ex.forget != nil {
 			if forgetErr := ex.forget(); forgetErr != nil {

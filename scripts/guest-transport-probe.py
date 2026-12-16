@@ -193,7 +193,9 @@ def probe(binary, out, *, recoverable):
                     socket_path,
                     "-owner",
                     owner,
-                    *(["-state-dir", str(Path(d) / "state"), "-recover-running"] if recoverable else []),
+                    "-state-dir",
+                    str(Path(d) / "state"),
+                    *(["-recover-running"] if recoverable else []),
                     "-addr",
                     f"127.0.0.1:{port}",
                 ],
@@ -260,8 +262,8 @@ def probe(binary, out, *, recoverable):
                         actual = docker(
                             "exec", cid, "sha256sum", "/.execlet/guest"
                         ).split()[0]
-                        from hashlib import sha256
                         import platform
+                        from hashlib import sha256
 
                         arch = {
                             "x86_64": "amd64",
@@ -327,6 +329,31 @@ def probe(binary, out, *, recoverable):
                     "echo alive >/tmp/sibling; until test -f /tmp/finish; do sleep .05; done; exit 29"]}, 201)
                 cid = "execlet-" + sb["id"]
                 docker("exec", cid, "sh", "-ec", "until test -s /tmp/sibling; do sleep .05; done")
+                if not recoverable:
+                    rejected = call(
+                        "POST",
+                        base + "/executions",
+                        {"command": ["python3", "-c", "x" * (160 << 10)]},
+                        502,
+                    )
+                    assert rejected["code"] == "backend_error", rejected
+                    current = call("GET", base)
+                    sibling_after = call("GET", base + "/executions/" + sibling["id"])
+                    container_running = bool(docker("ps", "-q", "--filter", "name=^" + cid + "$"))
+                    assert current["state"] == "running", current
+                    assert sibling_after["state"] == "running", sibling_after
+                    assert container_running
+                    assert "execution_id" not in rejected, rejected
+                    record(
+                        "native_start_rejected",
+                        {
+                            "argument_bytes": 160 << 10,
+                            "response": rejected,
+                            "sandbox_state": current["state"],
+                            "surviving_execution": sibling_after["id"],
+                            "container_running": container_running,
+                        },
+                    )
                 request = {
                     "command": [
                         "sh",

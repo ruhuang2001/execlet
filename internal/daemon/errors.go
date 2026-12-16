@@ -56,6 +56,8 @@ var ErrNotFound = errors.New("daemon: not found")
 
 var ErrStartNotSent = errors.New("daemon: execution start not sent")
 
+var ErrStartRejected = errors.New("daemon: execution start rejected")
+
 var ErrStartUnconfirmed = errors.New("daemon: execution start unconfirmed")
 
 var ErrCreateUnconfirmed = errors.New("daemon: container create unconfirmed")

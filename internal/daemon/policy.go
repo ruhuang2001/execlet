@@ -244,7 +244,6 @@ func (b *PolicyBackend) releaseAllocation(id string) {
 }
 
 func (b *PolicyBackend) Remove(ctx context.Context, id string) error {
-	b.requestRefill()
 	err := b.Backend.Remove(ctx, id)
 	if err == nil || errors.Is(err, ErrNotFound) {
 		b.releaseAllocation(id)

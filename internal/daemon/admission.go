@@ -118,9 +118,10 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 	var containerID, id string
 	var pool *PolicyBackend
 	if policy, ok := s.backend.(*PolicyBackend); ok && len(opts.mounts) == 0 && len(policy.targets) > 0 && policy.policy.allowsImage(spec.Image) {
-		pool = policy
-		containerID, id = pool.takeReady(ctx, keyOf(spec))
-		if id == "" && ctx.Err() != nil {
+		containerID, id = policy.takeReady(ctx, keyOf(spec))
+		if id != "" {
+			pool = policy
+		} else if ctx.Err() != nil {
 			return Sandbox{}, &Error{Code: CodeUnavailable, Message: "sandbox creation interrupted", Err: ctx.Err()}
 		}
 	}
@@ -130,7 +131,7 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 	spec.Name = "execlet-" + id
 	spec.Labels = map[string]string{OwnerLabelKey: s.owner, SandboxIDLabelKey: id}
 	returnStandby := func() {
-		if containerID != "" && pool != nil {
+		if pool != nil {
 			pool.putReady(keyOf(spec), containerID)
 		}
 	}
@@ -232,5 +233,8 @@ func (s *Sandboxes) Create(ctx context.Context, req CreateRequest) (result Sandb
 	}
 	out := sb.snapshot()
 	sb.mu.Unlock()
+	if pool != nil {
+		pool.requestRefill()
+	}
 	return out, nil
 }

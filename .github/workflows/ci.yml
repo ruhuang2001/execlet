@@ -50,11 +50,11 @@ jobs:
             *) tag='' ;;
           esac
           printf '%s\n' "tag=$tag" "sdks=$sdks" "guest=$guest" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.select.outputs.guest == 'true'
         with:
           ref: ${{ env.CI_SOURCE }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         if: steps.select.outputs.guest == 'true'
         with:
           go-version-file: go.mod
@@ -62,7 +62,7 @@ jobs:
       - name: build both Linux guest agents once
         if: steps.select.outputs.guest == 'true'
         run: make -j2 agent
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.select.outputs.guest == 'true'
         with:
           name: guest-agents
@@ -81,34 +81,34 @@ jobs:
     env:
       PYTHON: python
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
           fetch-depth: 0
       - &native-go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache-dependency-path: |
             go.mod
             go.sum
       - &guest-agents
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         if: needs.profile.outputs.guest == 'true'
         with:
           name: guest-agents
           path: internal/dockerbackend/guestbin
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: |
             sandbox-ts/package-lock.json
             scripts/e2b-compatibility/package-lock.json
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.15'
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           version: ${{ env.EXECLET_UV_VERSION }}
       - name: prepare pinned references and SDK build tools
@@ -144,7 +144,7 @@ jobs:
           } > artifacts/remaining-containers.txt
           cat artifacts/remaining-containers.txt
           test ! -s artifacts/remaining-containers.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.profile.outputs.guest == 'true'
         with:
           name: sdk-distributions
@@ -153,7 +153,7 @@ jobs:
             artifacts/e2b-ci/npm/*.tgz
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: e2b-compatibility-artifacts
@@ -176,11 +176,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
       - *native-go
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.15'
       - *guest-agents
@@ -195,7 +195,7 @@ jobs:
         if: inputs.ref == '' || hashFiles('scripts/e2e-recovery.py') != ''
         run: python scripts/e2e-recovery.py --server bin/execletd --image "$SANDBOX_E2B_IMAGE" --out artifacts/operations/recovery-acceptance.json
       - *no-containers
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: operations-artifacts
@@ -212,18 +212,18 @@ jobs:
     if: needs.profile.outputs.sdks == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
       - *guest-agents
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.15'
       - run: bash scripts/e2e-stdin.sh artifacts/stdin-e2e
@@ -233,7 +233,7 @@ jobs:
         if: inputs.ref == '' || hashFiles('scripts/e2e-docker-backend.sh') != ''
         run: bash scripts/e2e-docker-backend.sh artifacts
       - *no-containers
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: stdin-e2e-artifacts
@@ -252,12 +252,12 @@ jobs:
     if: needs.profile.outputs.sdks == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
       - *native-go
       - *guest-agents
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -268,7 +268,7 @@ jobs:
         if: inputs.ref != '' && needs.profile.outputs.guest == 'true'
         run: node --test sandbox-ts/tests/*.test.mjs
       - *no-containers
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: typescript-e2e-artifacts
@@ -286,7 +286,7 @@ jobs:
       HISTORICAL_REF: ${{ inputs.ref }}
       LEGACY_TAG: ${{ needs.profile.outputs.legacy_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
           fetch-depth: 0
@@ -296,25 +296,25 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ./scripts/check-commit-msg.sh "$BASE..$HEAD_SHA"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: needs.profile.outputs.guest == 'true'
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         if: needs.profile.outputs.guest == 'true'
         with:
           version: ${{ env.EXECLET_UV_VERSION }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: needs.profile.outputs.guest == 'true'
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: sandbox-ts/package-lock.json
-      - uses: golangci/golangci-lint-action@v8
+      - uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
       - name: resolve the diff base and run the applicable static checks
@@ -335,13 +335,13 @@ jobs:
           else
             make static-checks
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && needs.profile.outputs.guest == 'true'
         with:
           name: comment-lint-e2e
           path: artifacts/comment-lint/e2e.json
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && needs.profile.outputs.legacy_tag == '' && hashFiles('scripts/check-api-compatibility.py') != ''
         with:
           name: compatibility-reports
@@ -361,10 +361,10 @@ jobs:
     needs: profile
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -389,16 +389,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
       - name: run bounded parsers and SSE fuzz targets
         run: make fuzz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: scheduled-fuzz
@@ -416,11 +416,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -436,7 +436,7 @@ jobs:
       - *guest-agents
       - name: sample idle Docker traffic and terminal echo latency
         run: make guest-idle-bench
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: benchmark-reports
@@ -448,11 +448,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache-dependency-path: |
@@ -463,12 +463,12 @@ jobs:
         if: needs.profile.outputs.legacy_tag == ''
         run: python3 scripts/test-install.py -v
       - name: check release configuration
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@v7
         with:
           version: '~> v2'
           args: check
       - name: release snapshot
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@v7
         with:
           version: '~> v2'
           args: release --snapshot --clean
@@ -521,7 +521,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then make soak-extended; fi
           python3 -B scripts/test-host-acceptance.py -v
       - *no-containers
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: release-snapshot
@@ -537,12 +537,12 @@ jobs:
     needs: profile
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
       - *native-go
       - *guest-agents
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.15'
       - name: core, concurrency and Go SDK scenarios
@@ -551,7 +551,7 @@ jobs:
         if: needs.profile.outputs.sdks == 'true'
         run: bash scripts/e2e-observability.sh artifacts/observability-e2e
       - *no-containers
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: e2e-artifacts
@@ -569,19 +569,19 @@ jobs:
       matrix:
         suite: ${{ fromJSON(inputs.ref && '["feature-e2e"]' || '["lifecycle-e2e","storage-e2e","mcp-e2e","guest-e2e"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
       - *native-go
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.15'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: matrix.suite == 'guest-e2e' || matrix.suite == 'feature-e2e'
         with:
           node-version: '22'
       - *guest-agents
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
         if: matrix.suite == 'guest-e2e' || matrix.suite == 'feature-e2e'
         with:
           platforms: arm64
@@ -600,7 +600,7 @@ jobs:
         if: matrix.suite == 'guest-e2e' || (matrix.suite == 'feature-e2e' && needs.profile.outputs.legacy_tag == '')
         run: make browser-e2e
       - *no-containers
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: feature-evidence-${{ matrix.suite }}
@@ -615,11 +615,11 @@ jobs:
     if: needs.profile.outputs.guest == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
       - *native-go
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.15'
       - *guest-agents
@@ -655,7 +655,7 @@ jobs:
         if: always()
         run: if test -d artifacts; then sudo chown -R "$(id -u):$(id -g)" artifacts; fi
       - *no-containers
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: runtime-evidence
@@ -676,15 +676,15 @@ jobs:
       matrix:
         python-version: ['3.10', '3.15']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.CI_SOURCE }}
       - *native-go
       - *guest-agents
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           version: ${{ env.EXECLET_UV_VERSION }}
       - name: build Python distribution
@@ -707,7 +707,7 @@ jobs:
         if: needs.profile.outputs.guest == 'true' && matrix.python-version == '3.10'
         run: python -B -m unittest discover -s sandbox-python/tests -v
       - *no-containers
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: python-sdk-${{ matrix.python-version }}

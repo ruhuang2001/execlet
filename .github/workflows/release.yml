@@ -33,7 +33,7 @@ jobs:
       tag: ${{ steps.source.outputs.tag }}
       sha: ${{ steps.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: resolve immutable release source
@@ -63,11 +63,11 @@ jobs:
       RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -84,7 +84,7 @@ jobs:
           assert version == os.environ["RELEASE_TAG"][1:], version
           PY
       - name: build versioned release artifacts
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@v7
         with:
           version: v2.20.0
           args: release --clean --skip=publish
@@ -134,7 +134,7 @@ jobs:
         run: |
           python3 scripts/release-preflight.py --dist dist --expect-version "${RELEASE_TAG#v}" \
             --docs docs/quickstart.md --out "$RUNNER_TEMP/release-preflight.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ needs.resolve.outputs.tag }}
           path: |

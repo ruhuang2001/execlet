@@ -64,6 +64,12 @@ def policy_restart(server, image, work):
         paused = request(daemon, "GET", path)
         assert paused["state"] == "paused" and paused["expires_at"] is None, paused
         wait_for_docker_pause(daemon, container)
+        daemon.stop(crash=True)
+        daemon.start()
+        restored = request(daemon, "GET", path)
+        assert restored["state"] == "paused" and restored["expires_at"] is None, restored
+        wait_for_docker_pause(daemon, container)
+        assert daemon.owned(sandbox["id"]) == [container]
         assert request(daemon, "POST", path + "/resume")["state"] == "running"
         assert daemon.owned(sandbox["id"]) == [container]
         request(daemon, "DELETE", path)
@@ -247,7 +253,8 @@ def main():
 
             path, uncertain_pause = create(timeout_seconds=45)
             proxy.pause_then_fail = True
-            request(daemon, "POST", path + "/pause", expected=502)
+            status, pause_result = request(daemon, "POST", path + "/pause", with_status=True)
+            assert status == 200 and pause_result["state"] == "paused", pause_result
             confirmed_pause = request(daemon, "GET", path)
             assert confirmed_pause["state"] == "paused", confirmed_pause
             assert confirmed_pause["expires_at"] == uncertain_pause["expires_at"], confirmed_pause
@@ -255,7 +262,7 @@ def main():
             assert daemon.docker("inspect", "--format", "{{.State.Paused}}", container) == "true"
             request(daemon, "POST", path + "/resume")
             result["pause_error_confirmed_by_liveness"] = {
-                "api_error_status": 502,
+                "api_status": status,
                 "confirmed_state": confirmed_pause["state"],
                 "deadline_preserved": confirmed_pause["expires_at"],
                 "docker_paused_before_resume": True,

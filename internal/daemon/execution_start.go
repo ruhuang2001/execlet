@@ -204,7 +204,7 @@ func (s *Sandboxes) StartExecution(ctx context.Context, sandboxID string, req Ex
 
 	ex.proc = proc
 	if ex.recoveryToken == "" && req.TimeoutSeconds != nil && *req.TimeoutSeconds > 0 {
-		deadline := s.now().Add(time.Duration(*req.TimeoutSeconds) * time.Second)
+		deadline := ex.startedAt.Add(time.Duration(*req.TimeoutSeconds) * time.Second)
 		ex.deadline = &deadline
 	}
 	if req.TimeoutMS != nil {

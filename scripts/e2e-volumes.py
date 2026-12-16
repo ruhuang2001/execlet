@@ -190,11 +190,24 @@ class Suite:
         check["isolated_sha256"] = [hashlib.sha256(self.file(s, "same")).hexdigest() for s in (one, two)]
 
         assert self.request("POST", one + "/pause", 200)["state"] == "paused"
-        name = "execlet-" + one.rsplit("/", 1)[1]
+        sandbox_id = one.rsplit("/", 1)[1]
+        name = "execlet-" + sandbox_id
+        container, = daemon.owned(sandbox_id)
         assert shell("docker", "inspect", "--format", "{{.State.Paused}}", name) == "true"
         check["paused_delete"] = self.request("DELETE", va, 409, code="volume_in_use")
+        self.stop(crash=True)
+        self.start()
+        recovered = self.request("GET", one, 200)
+        assert recovered["state"] == "paused", recovered
+        assert daemon.owned(sandbox_id) == [container]
+        assert shell("docker", "inspect", "--format", "{{.State.Paused}}", name) == "true"
         assert self.request("POST", one + "/resume", 200)["state"] == "running"
         assert self.file(one, "same") == a_data
+        check["paused_volume_recovery"] = {
+            "recovered_state": recovered["state"],
+            "resumed": True,
+            "data_preserved": True,
+        }
         self.stop(crash=True)
         self.start()
         assert shell("docker", "inspect", "--format", "{{.HostConfig.Runtime}}", name) == self.runtime

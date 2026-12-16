@@ -23,7 +23,11 @@ func (b *Backend) VerifyLimits(ctx context.Context, id string, spec daemon.Conta
 	if spec.Runtime != "" && h.Runtime != spec.Runtime {
 		return errors.New("runtime did not confirm isolation runtime")
 	}
-	if err := b.verifyMounts(ctx, id, value.Mounts, spec.Mounts); err != nil {
+	if value.State.Paused && h.Runtime != "runsc" {
+		if err := verifyDockerMounts(value.Mounts, spec.Mounts); err != nil {
+			return err
+		}
+	} else if err := b.verifyMounts(ctx, id, value.Mounts, spec.Mounts); err != nil {
 		return err
 	}
 	if h.Memory != int64(spec.MemoryMB)<<20 || h.MemorySwap != h.Memory || h.NanoCpus != spec.NanoCPUs || h.PidsLimit == nil || *h.PidsLimit != int64(spec.PidsLimit) || h.NetworkMode != networkMode(spec.Network) {
@@ -32,7 +36,9 @@ func (b *Backend) VerifyLimits(ctx context.Context, id string, spec daemon.Conta
 	var f []string
 	if h.Runtime == "runsc" {
 		f, err = b.runscLimits(ctx, id, value)
-	} else if value.State.Paused || !b.guest(id).tryControl(ctx, "limits", "", &f) {
+	} else if value.State.Paused {
+		return nil
+	} else if !b.guest(id).tryControl(ctx, "limits", "", &f) {
 		var data []byte
 		data, err = b.capture(ctx, id, []string{"sh", "-c", "set -eu; cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/pids.max /sys/fs/cgroup/cpu.max; ls /sys/class/net"})
 		f = strings.Fields(string(data))

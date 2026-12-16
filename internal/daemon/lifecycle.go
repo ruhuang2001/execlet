@@ -95,7 +95,7 @@ func (s *Sandboxes) pauseLocked(ctx context.Context, sb *sandbox, now time.Time)
 		}
 	}
 	sb.pauseLifetimeLocked(now)
-	return err
+	return nil
 }
 
 func (s *Sandboxes) Resume(ctx context.Context, id string) (Sandbox, error) {

@@ -14,6 +14,16 @@ import (
 	"github.com/ruhuang2001/execlet/internal/daemon/membackend"
 )
 
+type slowStartBackend struct {
+	*membackend.Backend
+	clock *fakeClock
+}
+
+func (b *slowStartBackend) Exec(ctx context.Context, id string, spec daemon.ExecSpec) (daemon.Process, error) {
+	b.clock.Advance(5 * time.Second)
+	return b.Backend.Exec(ctx, id, spec)
+}
+
 func TestLifetimeTimeout(t *testing.T) {
 	ctx := context.Background()
 
@@ -422,6 +432,29 @@ func TestExecutionTimeout(t *testing.T) {
 			t.Fatalf("sandbox state = %s, want killed: the lifetime deadline came first", sandbox.State)
 		}
 	})
+}
+
+func TestExecutionTimeoutIncludesBackendStartTime(t *testing.T) {
+	h := newHarness(t)
+	h.be.Programs["block"] = memLongBlock
+	h.s = daemon.New(&slowStartBackend{Backend: h.be, clock: h.clock},
+		daemon.WithClock(h.clock),
+		daemon.WithClassifierSleep(noSleep),
+		daemon.WithCancelGrace(10*time.Millisecond),
+		daemon.WithCancelDeadline(100*time.Millisecond),
+	)
+	sb := h.create(daemon.CreateRequest{TimeoutSeconds: ptr(0)})
+	ex, _, err := h.s.StartExecution(context.Background(), sb.ID, daemon.ExecuteRequest{
+		Command:        []string{"block"},
+		TimeoutSeconds: ptr(10),
+	})
+	wantNoError(t, err)
+	h.clock.Advance(5 * time.Second)
+	h.s.Reap(context.Background())
+	done := h.waitCompleted(sb.ID, ex.ID)
+	if done.TerminationReason == nil || *done.TerminationReason != daemon.ReasonTimeout {
+		t.Fatalf("reason = %v, want timeout at the deadline measured from request start", done.TerminationReason)
+	}
 }
 
 func TestIdleTimeout(t *testing.T) {

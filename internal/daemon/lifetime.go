@@ -9,7 +9,7 @@ func validTimeoutSeconds(seconds int) bool {
 	return seconds >= 0 && int64(seconds) <= math.MaxInt64/int64(time.Second)
 }
 
-func (sb *sandbox) restoreLifetimeLocked(live Liveness) {
+func (sb *sandbox) restoreLifetimeLocked(live Liveness, now time.Time) {
 	sb.state = StateRunning
 	if live == LivenessPaused {
 		sb.state = StatePaused
@@ -17,7 +17,7 @@ func (sb *sandbox) restoreLifetimeLocked(live Liveness) {
 	if sb.opts.timeoutSeconds == 0 || (sb.state == StatePaused && sb.opts.timeoutAction == ActionPause) {
 		sb.expiresAt = nil
 	} else if sb.expiresAt == nil {
-		sb.initializeLifetimeLocked(sb.createdAt)
+		sb.initializeLifetimeLocked(now)
 	}
 }
 

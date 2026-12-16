@@ -6,7 +6,33 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
+
+type stalledRemoval struct{ Backend }
+
+func (stalledRemoval) Remove(ctx context.Context, _ string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestOrphanRemovalDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		check := func(ctx context.Context, want time.Duration) {
+			t.Helper()
+			start := time.Now()
+			errs := RemoveContainers(ctx, stalledRemoval{}, []string{"orphan"})
+			if !errors.Is(errs[0], context.DeadlineExceeded) || time.Since(start) != want {
+				t.Fatalf("removal returned %v after %v, want deadline after %v", errs, time.Since(start), want)
+			}
+		}
+		check(t.Context(), shutdownBudget)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*shutdownBudget)
+		defer cancel()
+		check(ctx, 2*shutdownBudget)
+	})
+}
 
 type standbyRemovalProbe struct {
 	*volumeRecoveryBackend

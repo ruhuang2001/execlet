@@ -141,8 +141,8 @@ func (b *Backend) retryFiles(f *execFiles) bool {
 		if g == nil {
 			return true
 		}
-		if err := g.forgetJob(ctx, f.guestJob, ""); err != nil {
-			return daemon.CodeOf(err) == daemon.CodeNotFound || dockerapi.IsNotFound(err)
+		if err := g.forgetJob(ctx, f.guestJob, ""); err != nil && daemon.CodeOf(err) != daemon.CodeNotFound {
+			return dockerapi.IsNotFound(err)
 		}
 		f.guestJob = ""
 		f.exited = true

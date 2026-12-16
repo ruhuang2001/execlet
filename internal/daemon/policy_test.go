@@ -61,8 +61,24 @@ func TestStalledPrewarmReleasesReservation(t *testing.T) {
 		wantNoError(t, err)
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
-		go daemon.New(limited).Run(ctx)
+		store := daemon.New(limited)
+		go store.Run(ctx)
 		<-be.started
+		synctest.Wait()
+		if len(be.IDs()) != 1 || limited.Usage().Sandboxes != 2 {
+			t.Fatal("stalled image blocked provisioning of the healthy standby")
+		}
+		sb, err := store.Create(ctx, daemon.CreateRequest{Image: &good})
+		wantNoError(t, err)
+		if store.ContainerIDForTest(sb.ID) != be.IDs()[0] {
+			t.Fatal("request did not claim the healthy standby")
+		}
+		_, err = store.Delete(ctx, sb.ID)
+		wantNoError(t, err)
+		synctest.Wait()
+		if len(be.IDs()) != 2 {
+			t.Fatal("deletion did not trigger an immediate refill")
+		}
 		time.Sleep(2*time.Minute + time.Millisecond)
 		synctest.Wait()
 		if got := limited.Usage().Sandboxes; got != 1 {
@@ -73,6 +89,44 @@ func TestStalledPrewarmReleasesReservation(t *testing.T) {
 		if got := limited.Usage().Sandboxes; got != 0 {
 			t.Fatalf("shutdown retained %d reservations", got)
 		}
+	})
+}
+
+func TestPrewarmClaimDuringProvisioning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		image := "sha256:" + strings.Repeat("a", 64)
+		be := &policyRuntime{Backend: membackend.New()}
+		limited, err := daemon.NewPolicyBackend(be, daemon.DeploymentPolicy{
+			MaxSandboxes: 2, MemoryMB: 1024, NanoCPUs: 2_000_000_000, Pids: 2048,
+			Images: []string{image}, Networks: []daemon.NetworkMode{daemon.NetworkNone},
+			Prewarm: []daemon.PrewarmTarget{{Image: image, Count: 2}},
+		})
+		wantNoError(t, err)
+		store := daemon.New(limited)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		release := be.HoldCreate()
+		defer release()
+		go store.Run(ctx)
+		synctest.Wait()
+		req := daemon.CreateRequest{Image: &image}
+		short, cancel := context.WithTimeout(ctx, time.Millisecond)
+		defer cancel()
+		if _, err := store.Create(short, req); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("canceled claim returned %v", err)
+		}
+		if _, err := store.Create(ctx, req); daemon.CodeOf(err) != daemon.CodeRateLimited {
+			t.Fatalf("stalled standbys did not retain their quota: %v", err)
+		}
+		time.AfterFunc(time.Millisecond, release)
+		sb, err := store.Create(ctx, req)
+		wantNoError(t, err)
+		synctest.Wait()
+		if len(be.IDs()) != 2 || len(store.List()) != 1 || limited.Usage().Sandboxes != 2 {
+			t.Fatal("waiting for a standby leaked a claim or created an extra container")
+		}
+		_, err = store.Delete(ctx, sb.ID)
+		wantNoError(t, err)
 	})
 }
 

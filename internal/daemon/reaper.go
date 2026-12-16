@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -196,6 +197,26 @@ func (s *Sandboxes) removeBounded(ctx context.Context, containerID string) error
 	callCtx, cancel := context.WithTimeout(ctx, BackendCallTimeout)
 	defer cancel()
 	return s.backend.Remove(callCtx, containerID)
+}
+
+func RemoveContainers(ctx context.Context, backend Backend, ids []string) []error {
+	if len(ids) == 0 {
+		return nil
+	}
+	errs := make([]error, len(ids))
+	var workers sync.WaitGroup
+	slots := make(chan struct{}, shutdownWorkers)
+	for i, id := range ids {
+		slots <- struct{}{}
+		workers.Go(func() {
+			defer func() { <-slots }()
+			call, cancel := backendCtx(ctx)
+			defer cancel()
+			errs[i] = backend.Remove(call, id)
+		})
+	}
+	workers.Wait()
+	return errs
 }
 
 func (s *Sandboxes) confirmRemoval(sandboxID, containerID string) {

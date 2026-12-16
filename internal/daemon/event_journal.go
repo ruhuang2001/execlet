@@ -184,9 +184,8 @@ func (j *Journal) readEventLogs(entries []os.DirEntry, executions map[string][]s
 
 func (l *eventLog) restoreEvents(events []Event, stdoutOffset, stderrOffset int64, truncated bool) {
 	previous := l.retained
-	l.indexed, l.retained, l.outputEvents, l.nextID = 0, 0, 0, 0
-	l.stdout.Reset()
-	l.stderr.Reset()
+	l.resetOutputLocked()
+	l.retained, l.outputEvents, l.nextID = 0, 0, 0
 	l.complete = false
 	l.events = events
 	l.stdoutOffset, l.stderrOffset, l.truncated = stdoutOffset, stderrOffset, truncated

@@ -177,6 +177,54 @@ func TestEventStream(t *testing.T) {
 func TestTruncation(t *testing.T) {
 	ctx := context.Background()
 
+	t.Run("live tail snapshots keep each stream at its own offset", func(t *testing.T) {
+		h := newHarness(t)
+		sb := h.create(daemon.CreateRequest{})
+		chunks := make(chan [2][]byte)
+		defer close(chunks)
+		h.be.Streamers["tail"] = func(_ context.Context, write func([]byte, []byte) error) int {
+			for chunk := range chunks {
+				if err := write(chunk[0], chunk[1]); err != nil {
+					return 1
+				}
+			}
+			return 0
+		}
+		ex, _, err := h.s.StartExecution(t.Context(), sb.ID, daemon.ExecuteRequest{Command: []string{"tail"}, OutputTail: true})
+		wantNoError(t, err)
+		st, err := h.s.Events(sb.ID, ex.ID, 0)
+		wantNoError(t, err)
+		defer st.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		var want [2]strings.Builder
+		const window = daemon.MaxOutputBytes / daemon.MaxEventDataBytes
+		for i := range window + 9 {
+			var chunk [2][]byte
+			part := strings.Repeat(string(rune('A'+i)), daemon.MaxEventDataBytes)
+			chunk[i%2] = []byte(part)
+			want[i%2].WriteString(part)
+			select {
+			case chunks <- chunk:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			_, _, err := st.Next(ctx)
+			wantNoError(t, err)
+			if i+1 < window {
+				continue
+			}
+			got, err := h.s.GetExecution(sb.ID, ex.ID)
+			wantNoError(t, err)
+			dropped := i + 1 - window
+			out, stderr := (dropped+1)/2*daemon.MaxEventDataBytes, dropped/2*daemon.MaxEventDataBytes
+			if got.StdoutOffset != int64(out) || got.StderrOffset != int64(stderr) ||
+				got.Stdout != want[0].String()[out:] || got.Stderr != want[1].String()[stderr:] {
+				t.Fatalf("snapshot after %d chunks: stdout %d@%d, stderr %d@%d", i+1, len(got.Stdout), got.StdoutOffset, len(got.Stderr), got.StderrOffset)
+			}
+		}
+	})
+
 	t.Run("byte limit", func(t *testing.T) {
 		h := newHarness(t)
 		sb := h.create(daemon.CreateRequest{})

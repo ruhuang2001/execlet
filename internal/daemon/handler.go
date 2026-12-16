@@ -337,22 +337,21 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 	if err := writer.start(streamCtx); err != nil {
 		return
 	}
+	var batch bytes.Buffer
 	for {
 		events, done, err := stream.Next(streamCtx)
 		if err != nil {
 			return
 		}
 		if len(events) > 0 {
-			var batch bytes.Buffer
-			for _, ev := range events {
-				data, err := renderEvent(ev)
-				if err != nil {
-					return
-				}
-				batch.Write(data)
+			if err := renderEvents(&batch, events); err != nil {
+				return
 			}
 			if err := writer.write(streamCtx, batch.Bytes()); err != nil {
 				return
+			}
+			if batch.Cap() > 2*MaxEventDataBytes {
+				batch = bytes.Buffer{}
 			}
 		}
 		if done {
@@ -361,34 +360,45 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func renderEvent(ev Event) ([]byte, error) {
-	var payload any
+func renderEvents(batch *bytes.Buffer, events []Event) error {
+	batch.Reset()
+	size := 64 * len(events)
+	for _, ev := range events {
+		size += len(ev.Data)
+		if ev.Execution != nil {
+			size += len(ev.Execution.Stdout) + len(ev.Execution.Stderr) + 512
+		}
+	}
+	batch.Grow(size + size/4)
+	for _, ev := range events {
+		batch.WriteString("id: ")
+		batch.Write(strconv.AppendUint(batch.AvailableBuffer(), ev.ID, 10))
+		batch.WriteString("\nevent: ")
+		batch.WriteString(string(ev.Type))
+		batch.WriteString("\ndata: ")
+		if err := wirejson.Write(batch, eventPayload(ev)); err != nil {
+			return fmt.Errorf("daemon: encode %s event: %w", ev.Type, err)
+		}
+		batch.WriteString("\n\n")
+	}
+	return nil
+}
+
+func eventPayload(ev Event) any {
 	switch ev.Type {
 	case EventStdout, EventStderr:
-		payload = struct {
+		return struct {
 			Data string `json:"data"`
 		}{string(ev.Data)}
 	case EventTruncated:
-		payload = struct {
+		return struct {
 			Limit int `json:"limit_bytes"`
 		}{ev.LimitBytes}
 	case EventComplete:
-		payload = ev.Execution
+		return ev.Execution
 	default:
-		payload = ev.Data
+		return ev.Data
 	}
-	data, err := wirejson.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("daemon: encode %s event: %w", ev.Type, err)
-	}
-	line := make([]byte, 0, len(data)+len(ev.Type)+42)
-	line = append(line, "id: "...)
-	line = strconv.AppendUint(line, ev.ID, 10)
-	line = append(line, "\nevent: "...)
-	line = append(line, ev.Type...)
-	line = append(line, "\ndata: "...)
-	line = append(line, data...)
-	return append(line, '\n', '\n'), nil
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {

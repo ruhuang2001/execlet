@@ -259,6 +259,10 @@ func (s *Sandboxes) Shutdown(ctx context.Context) {
 	sem := make(chan struct{}, shutdownWorkers)
 	for _, sb := range s.sandboxesInCreationOrder() {
 		sb.mu.Lock()
+		if sb.state == StateKilled && !s.retentionProtectedLocked(sb) {
+			sb.mu.Unlock()
+			continue
+		}
 		_ = s.killLocked(sb, KillRequested)
 		container := sb.container
 		sb.mu.Unlock()

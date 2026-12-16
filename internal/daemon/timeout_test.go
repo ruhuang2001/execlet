@@ -701,12 +701,19 @@ func TestDurableJournalSkipsIdleReapWritesAndPersistsTransitions(t *testing.T) {
 	_, err = s.Resume(ctx, live.ID)
 	wantCode(t, err, daemon.CodeInvalidState)
 
+	s.DrainPersistent(ctx)
+	if inodeOf(noIdle.ID) != noIdleIno || inodeOf(killed.ID) != killedIno {
+		t.Fatal("shutdown rewrote a clean manifest")
+	}
 	_ = j.Close()
 	j2, err := daemon.OpenJournal(dir, "test-owner")
 	wantNoError(t, err)
 	defer func() { _ = j2.Close() }()
 	s2 := daemon.New(be, daemon.WithOwnerLabel("test-owner"), daemon.WithClock(clock), daemon.WithClassifierSleep(noSleep))
 	wantNoError(t, s2.Recover(ctx, j2, be))
+	if inodeOf(noIdle.ID) != noIdleIno {
+		t.Fatal("recovery rewrote an unchanged live sandbox")
+	}
 	recovered, err := s2.Get(live.ID)
 	wantNoError(t, err)
 	if recovered.State != daemon.StateKilled || recovered.KillReason == nil || *recovered.KillReason != daemon.KillEvicted {

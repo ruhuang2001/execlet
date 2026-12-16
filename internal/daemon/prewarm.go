@@ -69,11 +69,30 @@ func (p DeploymentPolicy) prewarmTargets() (map[prewarmKey]int, error) {
 	return targets, nil
 }
 
-func (b *PolicyBackend) takeReady(k prewarmKey) (string, string) {
+type prewarmBatch struct {
+	active int
+	next   chan struct{}
+}
+
+func (b *PolicyBackend) takeReady(ctx context.Context, k prewarmKey) (string, string) {
 	b.mu.Lock()
+	if batch := b.starting[k]; len(b.ready[k]) == 0 && batch != nil && batch.active > 1 {
+		if batch.next == nil {
+			batch.next = make(chan struct{})
+		}
+		next := batch.next
+		b.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", ""
+		case <-time.After(100 * time.Millisecond):
+		case <-next:
+		}
+		b.mu.Lock()
+	}
 	defer b.mu.Unlock()
 	ids := b.ready[k]
-	if len(ids) == 0 {
+	if len(ids) == 0 || ctx.Err() != nil {
 		return "", ""
 	}
 	id := ids[len(ids)-1]
@@ -155,17 +174,32 @@ func (b *PolicyBackend) desiredPrewarm() map[prewarmKey]int {
 
 func (b *PolicyBackend) trimPrewarm(ctx context.Context, targets map[prewarmKey]int, retry func(string)) {
 	b.mu.Lock()
-	keys := slices.Collect(maps.Keys(b.ready))
+	var excess []string
+	for key, ids := range b.ready {
+		keep := min(len(ids), targets[key])
+		excess = append(excess, ids[keep:]...)
+		if keep == 0 {
+			delete(b.ready, key)
+		} else {
+			b.ready[key] = ids[:keep]
+		}
+	}
 	b.mu.Unlock()
-	for _, key := range keys {
-		ids := b.readyIDs(key)
-		for _, id := range ids[min(len(ids), targets[key]):] {
-			b.discardReady(ctx, key, id, retry)
+	for i, err := range RemoveContainers(ctx, b, excess) {
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			retry(excess[i])
 		}
 	}
 }
 
-func (s *Sandboxes) createStandby(ctx context.Context, b *PolicyBackend, key prewarmKey) (string, error) {
+func (b *PolicyBackend) requestRefill() {
+	select {
+	case b.refill <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Sandboxes) createStandby(ctx context.Context, b *PolicyBackend, spec ContainerSpec) (string, error) {
 	create, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() {
@@ -176,7 +210,7 @@ func (s *Sandboxes) createStandby(ctx context.Context, b *PolicyBackend, key pre
 		}
 	})
 	defer stop()
-	intent := standbyIntent{SandboxID: newID("sbx_"), Profile: key}
+	intent := standbyIntent{SandboxID: spec.Labels[SandboxIDLabelKey], Profile: keyOf(spec)}
 	var checkpoint CreateCheckpoint
 	if s.journal != nil {
 		checkpoint = func(pending bool) error {
@@ -187,7 +221,7 @@ func (s *Sandboxes) createStandby(ctx context.Context, b *PolicyBackend, key pre
 			return s.journal.health()
 		}
 	}
-	id, err := b.CreateWithCheckpoint(create, key.standbySpec(intent.SandboxID, s.owner), checkpoint)
+	id, err := b.createReserved(create, spec, checkpoint)
 	if err != nil && id != "" {
 		if !strings.HasPrefix(id, PendingStandbyCreatePrefix) {
 			intent.Container = id
@@ -230,50 +264,105 @@ func (s *Sandboxes) drainPrewarm(ctx context.Context, b *PolicyBackend) {
 }
 
 func (s *Sandboxes) maintainPrewarm(ctx context.Context, b *PolicyBackend) {
+	type result struct {
+		key  prewarmKey
+		name string
+		id   string
+		err  error
+	}
 	type failure struct {
 		delay time.Duration
 		next  time.Time
 	}
 	failures := map[prewarmKey]failure{}
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	for {
+	backoff := func(key prewarmKey, err error) {
+		if ctx.Err() != nil || time.Now().Before(failures[key].next) {
+			return
+		}
+		delay := min(time.Minute, max(2*time.Second, 2*failures[key].delay))
+		failures[key] = failure{delay, time.Now().Add(delay)}
+		slog.WarnContext(ctx, "prewarm create deferred", "image", key.Image, "runtime", key.Runtime, "error_code", CodeOf(err), "retry_in", delay.String())
+	}
+	done := make(chan result, 2)
+	active := 0
+	finish := func(r result) {
+		active--
+		if r.err != nil {
+			backoff(r.key, r.err)
+			b.releaseAllocation(r.name)
+		} else {
+			if !time.Now().Before(failures[r.key].next) {
+				delete(failures, r.key)
+			}
+			b.putReady(r.key, r.id)
+		}
+		b.mu.Lock()
+		batch := b.starting[r.key]
+		if batch.next != nil {
+			close(batch.next)
+			batch.next = nil
+		}
+		batch.active--
+		if batch.active == 0 {
+			delete(b.starting, r.key)
+		}
+		b.mu.Unlock()
+	}
+	defer func() {
+		for active > 0 {
+			finish(<-done)
+		}
+	}()
+	tick := time.Tick(time.Second)
+	for ctx.Err() == nil {
 		targets := b.desiredPrewarm()
 		b.trimPrewarm(ctx, targets, s.queueStandbyRemoval)
 		maps.DeleteFunc(failures, func(k prewarmKey, _ failure) bool { return targets[k] == 0 })
 		for key, count := range targets {
-			for _, id := range b.readyIDs(key) {
-				probe, cancel := backendCtx(ctx)
-				live, err := b.Liveness(probe, id)
-				cancel()
-				if err == nil && live != LivenessRunning {
-					b.discardReady(ctx, key, id, s.queueStandbyRemoval)
-				}
-			}
 			if time.Now().Before(failures[key].next) {
 				continue
 			}
 			for range count - b.standbyCount(key) {
-				if ctx.Err() != nil {
-					return
+				if active == cap(done) || ctx.Err() != nil {
+					break
 				}
-				id, err := s.createStandby(ctx, b, key)
-				if err != nil {
-					if ctx.Err() == nil {
-						delay := min(time.Minute, max(2*time.Second, 2*failures[key].delay))
-						failures[key] = failure{delay, time.Now().Add(delay)}
-						slog.WarnContext(ctx, "prewarm create deferred", "image", key.Image, "runtime", key.Runtime, "error_code", CodeOf(err), "retry_in", delay.String())
+				spec := key.standbySpec(newID("sbx_"), s.owner)
+				if err := b.reserveCreate(spec); err != nil {
+					if CodeOf(err) != CodeRateLimited {
+						backoff(key, err)
 					}
 					break
 				}
-				delete(failures, key)
-				b.putReady(key, id)
+				b.mu.Lock()
+				if b.starting[key] == nil {
+					b.starting[key] = &prewarmBatch{}
+				}
+				b.starting[key].active++
+				b.mu.Unlock()
+				active++
+				go func() {
+					id, err := s.createStandby(ctx, b, spec)
+					done <- result{key, spec.Name, id, err}
+				}()
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
+		case r := <-done:
+			finish(r)
+		case <-b.refill:
+		case <-tick:
+			for key := range targets {
+				for _, id := range b.readyIDs(key) {
+					probe, cancel := backendCtx(ctx)
+					live, err := b.Liveness(probe, id)
+					cancel()
+					if err == nil && live != LivenessRunning {
+						b.discardReady(ctx, key, id, s.queueStandbyRemoval)
+					}
+				}
+			}
 		}
 	}
 }

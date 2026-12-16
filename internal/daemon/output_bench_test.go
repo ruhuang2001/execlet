@@ -3,6 +3,8 @@ package daemon
 import (
 	"bytes"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 )
@@ -117,18 +119,26 @@ func BenchmarkSSEReplay(b *testing.B) {
 			log.appendLocked(Event{Type: EventComplete, Execution: new(Execution)})
 			log.complete = true
 			log.mu.Unlock()
-			ctx := b.Context()
+			store := New(nil)
+			ex := &execution{id: "exe_replay", log: log, state: ExecCompleted}
+			store.byID["sbx_replay"] = &sandbox{id: "sbx_replay", state: StateRunning, executions: []*execution{ex}}
+			h := NewHandler(store, "bench")
+			req := httptest.NewRequestWithContext(b.Context(), http.MethodGet, "/", nil)
+			req.SetPathValue("sandbox_id", "sbx_replay")
+			req.SetPathValue("execution_id", ex.id)
+			req.Header.Set("Last-Event-ID", strconv.FormatUint(after, 10))
+			var body bytes.Buffer
 			b.ReportAllocs()
 			for b.Loop() {
-				events, done, err := log.wait(ctx, after)
-				if err != nil || !done {
-					b.Fatalf("replay done=%t, err=%v", done, err)
+				body.Reset()
+				w := &httptest.ResponseRecorder{Body: &body}
+				h.streamEvents(w, req)
+				if w.Code != http.StatusOK || body.Len() < MaxOutputBytes {
+					b.Fatalf("replay status=%d bytes=%d", w.Code, body.Len())
 				}
-				for _, event := range events {
-					if _, err := renderEvent(event); err != nil {
-						b.Fatal(err)
-					}
-				}
+			}
+			if bytes.Count(body.Bytes(), []byte("\nevent: ")) != MaxOutputEvents-int(after)+1 || !bytes.Contains(body.Bytes(), []byte("\nevent: complete\n")) {
+				b.Fatal("incomplete event replay")
 			}
 		})
 	}

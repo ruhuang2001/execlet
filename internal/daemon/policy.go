@@ -95,6 +95,8 @@ type PolicyBackend struct {
 	allocations map[string]ContainerSpec
 	ready       map[prewarmKey][]string
 	targets     map[prewarmKey]int
+	starting    map[prewarmKey]*prewarmBatch
+	refill      chan struct{}
 }
 
 func NewPolicyBackend(backend Backend, policy DeploymentPolicy) (*PolicyBackend, error) {
@@ -112,7 +114,12 @@ func NewPolicyBackend(backend Backend, policy DeploymentPolicy) (*PolicyBackend,
 	if err != nil {
 		return nil, err
 	}
-	return &PolicyBackend{targets: targets, ready: map[prewarmKey][]string{}, Backend: backend, policy: policy, allocations: make(map[string]ContainerSpec)}, nil
+	b := &PolicyBackend{targets: targets, ready: map[prewarmKey][]string{}, Backend: backend, policy: policy, allocations: make(map[string]ContainerSpec)}
+	if len(targets) > 0 {
+		b.starting = make(map[prewarmKey]*prewarmBatch)
+		b.refill = make(chan struct{}, 1)
+	}
+	return b, nil
 }
 
 func (b *PolicyBackend) DefaultRuntime() string {
@@ -165,17 +172,31 @@ func (b *PolicyBackend) Create(ctx context.Context, spec ContainerSpec) (string,
 }
 
 func (b *PolicyBackend) CreateWithCheckpoint(ctx context.Context, spec ContainerSpec, checkpoint CreateCheckpoint) (string, error) {
+	if err := b.reserveCreate(spec); err != nil {
+		return "", err
+	}
+	id, err := b.createReserved(ctx, spec, checkpoint)
+	if err != nil && id == "" {
+		b.releaseAllocation(spec.Name)
+	}
+	return id, err
+}
+
+func (b *PolicyBackend) reserveCreate(spec ContainerSpec) error {
 	if !b.allowedRuntime(spec.Runtime) || spec.Name == "" || !b.policy.allowsImage(spec.Image) || !slices.Contains(b.policy.Networks, spec.Network) || spec.NanoCPUs <= 0 || spec.MemoryMB < MinMemoryMB || int64(spec.MemoryMB) > math.MaxInt64>>20 || spec.PidsLimit < MinPidsLimit {
-		return "", errorf(CodeInvalidRequest, "deployment policy rejects image, network or unlimited CPU")
+		return errorf(CodeInvalidRequest, "deployment policy rejects image, network or unlimited CPU")
 	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	u := b.usageLocked()
 	if _, exists := b.allocations[spec.Name]; exists || u.Sandboxes >= min(b.policy.MaxSandboxes, MaxSandboxes) || int64(spec.MemoryMB) > b.policy.MemoryMB-u.MemoryMB || spec.NanoCPUs > b.policy.NanoCPUs-u.NanoCPUs || int64(spec.PidsLimit) > b.policy.Pids-u.Pids {
-		b.mu.Unlock()
-		return "", errorf(CodeRateLimited, "deployment resource budget exhausted")
+		return errorf(CodeRateLimited, "deployment resource budget exhausted")
 	}
 	b.allocations[spec.Name] = spec
-	b.mu.Unlock()
+	return nil
+}
+
+func (b *PolicyBackend) createReserved(ctx context.Context, spec ContainerSpec, checkpoint CreateCheckpoint) (string, error) {
 	id, err := createWithCheckpoint(ctx, b.Backend, spec, checkpoint)
 	if id != "" {
 		b.rekeyAllocation(spec.Name, id)
@@ -186,13 +207,7 @@ func (b *PolicyBackend) CreateWithCheckpoint(ctx context.Context, spec Container
 		}).VerifyLimits(ctx, id, spec)
 	}
 	if err != nil {
-		if id == "" {
-			b.mu.Lock()
-			delete(b.allocations, spec.Name)
-			b.mu.Unlock()
-			return "", backendError(err)
-		}
-		if len(spec.Mounts) != 0 || spec.Standby {
+		if id == "" || len(spec.Mounts) != 0 || spec.Standby {
 			return id, backendError(err)
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), BackendCallTimeout)
@@ -214,12 +229,21 @@ func (b *PolicyBackend) rekeyAllocation(oldID, newID string) {
 	}
 }
 
+func (b *PolicyBackend) releaseAllocation(id string) {
+	b.mu.Lock()
+	_, released := b.allocations[id]
+	delete(b.allocations, id)
+	b.mu.Unlock()
+	if released {
+		b.requestRefill()
+	}
+}
+
 func (b *PolicyBackend) Remove(ctx context.Context, id string) error {
+	b.requestRefill()
 	err := b.Backend.Remove(ctx, id)
 	if err == nil || errors.Is(err, ErrNotFound) {
-		b.mu.Lock()
-		delete(b.allocations, id)
-		b.mu.Unlock()
+		b.releaseAllocation(id)
 	}
 	return err
 }

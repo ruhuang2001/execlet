@@ -235,9 +235,11 @@ func (s *Sandboxes) run(ctx context.Context, sb *sandbox, ex *execution) {
 	}
 	delete(sb.running, ex.id)
 	if ex.finish(now, exitCode, outcome) {
-		sb.lastActivity = now
+		sb.touchLocked(now)
 		if !outcome.SandboxLost {
-			_ = s.saveSandboxLocked(sb)
+			if sb.dirty {
+				_ = s.saveSandboxLocked(sb)
+			}
 			if ex.recoveryToken != "" {
 				_ = s.acknowledgeJob(ctx, sb, ex)
 			}

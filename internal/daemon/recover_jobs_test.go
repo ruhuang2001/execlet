@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,30 @@ type recoveryGuest struct {
 	pauseErr  error
 	paused    bool
 }
+
+type terminalDeadlineBackend struct {
+	*recoveryGuest
+	deadlines []time.Time
+}
+
+func (*terminalDeadlineBackend) OpenTerminal(context.Context, string, string, ExecSpec, uint16, uint16) error {
+	return nil
+}
+func (*terminalDeadlineBackend) TerminalInput(context.Context, string, string, []byte) error {
+	return nil
+}
+func (*terminalDeadlineBackend) TerminalResize(context.Context, string, string, uint16, uint16) error {
+	return nil
+}
+func (*terminalDeadlineBackend) ReadTerminal(context.Context, string, string, int64) ([]byte, int64, bool, error) {
+	return nil, 0, true, nil
+}
+func (b *terminalDeadlineBackend) TerminalDone(ctx context.Context, _, _ string) (bool, error) {
+	deadline, _ := ctx.Deadline()
+	b.deadlines = append(b.deadlines, deadline)
+	return true, nil
+}
+func (*terminalDeadlineBackend) CloseTerminal(context.Context, string, string) error { return nil }
 
 func (b *recoveryGuest) Create(context.Context, ContainerSpec) (string, error) {
 	b.container = "recovery-container"
@@ -89,6 +114,26 @@ func (b *recoveryGuest) ForgetExecution(_ context.Context, _, _, token string) e
 		}
 	}
 	return b.forgetErr
+}
+
+func TestRecoveryTerminalRefreshAllowsOneBackendTimeoutPerTerminal(t *testing.T) {
+	b := &terminalDeadlineBackend{recoveryGuest: &recoveryGuest{}}
+	s := New(b)
+	sb := &sandbox{
+		container: "recovery-container",
+		terminals: map[string]bool{"first": true, "second": true},
+	}
+	if err := s.refreshTerminalsForRecovery(t.Context(), sb); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.deadlines) != 2 {
+		t.Fatalf("terminal status calls = %d, want 2", len(b.deadlines))
+	}
+	for _, deadline := range b.deadlines {
+		if remaining := time.Until(deadline); remaining <= BackendCallTimeout {
+			t.Fatalf("recovery refresh deadline leaves %s, want more than one backend timeout", remaining)
+		}
+	}
 }
 
 func openRecoveryStore(t *testing.T, dir string, b *recoveryGuest, opts ...Option) *Sandboxes {
@@ -446,5 +491,32 @@ func TestRecoveryAllowsReuseAfterLostCleanupReply(t *testing.T) {
 	<-next.done
 	if got, err := restarted.GetExecution(sb.ID, next.id); err != nil || got.ExitCode == nil || *got.ExitCode != 18 {
 		t.Fatalf("replacement result: %+v, %v", got, err)
+	}
+}
+
+func TestRecoveryCapsLegacyDurations(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	b := &recoveryGuest{jobs: make(map[string]*recoveryJob)}
+	s := openRecoveryStore(t, dir, b)
+	sb, err := s.Create(t.Context(), CreateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := s.byID[sb.ID].manifestLocked("")
+	manifest.Sandbox.TimeoutSeconds = int(math.MaxInt64)
+	manifest.Sandbox.IdleTimeoutSeconds = int(math.MaxInt64)
+	if err := s.journal.write(sb.ID+".json", manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := openRecoveryStore(t, dir, b)
+	got, err := restarted.Get(sb.ID)
+	want := int(math.MaxInt64 / int64(time.Second))
+	if err != nil || got.TimeoutSeconds != want || got.IdleTimeoutSeconds != want {
+		t.Fatalf("recovered legacy durations = %d/%d, want %d/%d: %v",
+			got.TimeoutSeconds, got.IdleTimeoutSeconds, want, want, err)
 	}
 }

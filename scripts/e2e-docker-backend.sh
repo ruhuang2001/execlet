@@ -19,7 +19,8 @@ awk '$1 == "---" && $2 == "SKIP:" && $3 != "TestRealLocalOOMCounter" {
 for test in TestRealNonRootPrivateStdin TestRealCounterAdvancesAcrossPause TestRealExternalKillIsEvicted \
   TestRealOOMIsOOM TestRealGuestCancelWhileOutputPending TestRealWorkingDirectoryIsPhysical \
   TestRealEnvironmentSurvivesTheShell TestRealEnvironmentOverrideAppliesWithoutEnvOnPath \
-  TestRealCommandPathWithEqualsIsNotAnAssignment TestRealWrapperDoesNotShadowImageVariables TestRealCreateNameConflict; do
+  TestRealCommandPathWithEqualsIsNotAnAssignment TestRealWrapperDoesNotShadowImageVariables \
+  TestRealLowMemoryGuestFallbackAndPausedExec TestRealPausedBindMountPolicyVerification TestRealCreateNameConflict; do
   grep -qF -- "--- PASS: $test " "$out/docker-backend.log" || {
     echo "missing Docker test result: $test" >&2
     exit 1

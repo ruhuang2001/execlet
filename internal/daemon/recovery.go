@@ -124,14 +124,12 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 			}
 			unsafe = !live.Alive()
 			if !unsafe {
-				sb.restoreLifetimeLocked(live)
 				now := s.now()
+				sb.restoreLifetimeLocked(live, now)
 				if reason, due := sb.dueTimeout(now); due {
 					if sb.timeoutAction(reason) == ActionKill {
 						unsafe = true
 						sb.killReason = &reason
-					} else if len(sb.running) != 0 {
-						unsafe = true
 					} else {
 						pauseDue = true
 					}
@@ -164,16 +162,18 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 			for _, id := range value.TerminalIDs {
 				sb.terminals[id] = true
 			}
-			unsafe = sb.state == StatePaused || s.refreshTerminals(ctx, sb) != nil
-			for _, running := range sb.terminals {
-				unsafe = unsafe || running
+			if sb.state != StatePaused {
+				unsafe = s.refreshTerminals(ctx, sb) != nil
+				for _, running := range sb.terminals {
+					unsafe = unsafe || running
+				}
 			}
 		}
 		if !unsafe {
 			if adopter, ok := s.backend.(interface {
 				Adopt(context.Context, string, ContainerSpec) error
 			}); ok {
-				unsafe = sb.state == StatePaused || adopter.Adopt(ctx, sb.container, spec) != nil
+				unsafe = adopter.Adopt(ctx, sb.container, spec) != nil
 			}
 		}
 		if !unsafe {
@@ -201,9 +201,11 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 					return ctx.Err()
 				}
 				if !errors.Is(err, ErrNotFound) {
-					return fmt.Errorf("pause expired sandbox %s during recovery: %w", sb.id, backendError(err))
+					slog.WarnContext(ctx, "will retry expired sandbox pause during reaping",
+						"sandbox_id", sb.id, "error_code", CodeOf(backendError(err)), "error", backendError(err))
+				} else {
+					unsafe = true
 				}
-				unsafe = true
 			}
 		}
 		if unsafe {
@@ -245,7 +247,11 @@ func (s *Sandboxes) Recover(ctx context.Context, j *Journal, backend RecoveryBac
 				delete(sb.running, ex.id)
 				ex.recoveryToken = ""
 				ex.log.markLost()
-				ex.finish(s.now(), -1, ExecOutcome{Reason: ReasonUnknown})
+				outcome := ReasonUnknown
+				if sb.killReason != nil && (*sb.killReason == KillTimeout || *sb.killReason == KillIdleTimeout) {
+					outcome = ReasonTimeout
+				}
+				ex.finish(s.now(), -1, ExecOutcome{Reason: outcome})
 			}
 		} else {
 			s.reservationLive[sb.id] = true

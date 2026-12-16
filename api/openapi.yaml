@@ -489,9 +489,10 @@ paths:
         Freezes every process in the sandbox, including a running execution.
         Idempotent: pausing a paused sandbox returns it unchanged. Not allowed
         while pending or killed. If the runtime reports an error after applying
-        the pause, the daemon checks liveness and records the confirmed paused
-        state before returning the backend error. Read the sandbox after an
-        ambiguous 502 response.
+        the pause, the daemon checks liveness. When it confirms the pause, it
+        records the paused state and returns 200 with the sandbox. Otherwise,
+        it returns the backend error. Read the sandbox after an ambiguous 502
+        response.
       responses:
         '200':
           description: The sandbox, in state paused.

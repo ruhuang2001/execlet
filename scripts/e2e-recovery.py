@@ -12,6 +12,7 @@ Failure scenarios:
 """
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -94,8 +95,8 @@ def snapshot(daemon, path, predicate):
     raise AssertionError((path, value))
 
 
-def sandbox(daemon, image):
-    result = request(daemon, "POST", "/v1/sandboxes", {"image": image, "network": "none"})
+def sandbox(daemon, image, **options):
+    result = request(daemon, "POST", "/v1/sandboxes", {"image": image, "network": "none", **options})
     container, = daemon.owned(result["id"])
     return "/v1/sandboxes/" + result["id"], container
 
@@ -134,6 +135,123 @@ def legacy_lost_slot(daemon, image, state, *, recoverable):
 def start(daemon, base, payload):
     result = request(daemon, "POST", base + "/executions", payload)
     return base + "/executions/" + result["id"]
+
+
+def lifetime_recovery(daemon, image, state, mode):
+    policy = "kill" if mode == "expired-kill" else "pause"
+    base, container = sandbox(daemon, image, timeout_seconds=60, timeout_action=policy)
+    source = """
+import time
+from pathlib import Path
+print("recovery-started", flush=True)
+while not Path("/tmp/recovery-finish").exists():
+    time.sleep(.025)
+print("recovery-finished", flush=True)
+"""
+    path = start(daemon, base, {"command": ["python3", "-u", "-c", source], "output_tail": True})
+    before = snapshot(daemon, path, lambda value: value["stdout"] == "recovery-started\n")
+    sandbox_id = before["sandbox_id"]
+    manifest_path = state / (sandbox_id + ".json")
+    if mode == "missing-deadline":
+        request(daemon, "POST", base + "/pause")
+        manifest = json.loads(manifest_path.read_bytes())
+        manifest["sandbox"]["created_at"] = "2000-01-01T00:00:00Z"
+        manifest["sandbox"]["expires_at"] = None
+        manifest_path.write_text(json.dumps(manifest))
+        request(daemon, "POST", base + "/resume")
+    manifest = json.loads(manifest_path.read_bytes())
+    if mode == "missing-deadline":
+        manifest["sandbox"]["created_at"] = "2000-01-01T00:00:00Z"
+        manifest["sandbox"]["expires_at"] = None
+    else:
+        manifest["sandbox"]["expires_at"] = "2000-01-01T00:00:00Z"
+    manifest_path.write_text(json.dumps(manifest))
+    daemon.stop(crash=True)
+    daemon.start()
+
+    recovered = request(daemon, "GET", base)
+    execution = request(daemon, "GET", path)
+    if mode == "expired-kill":
+        assert recovered["state"] == "killed" and recovered["kill_reason"] == "timeout", recovered
+        assert execution["state"] == "completed" and execution["termination_reason"] == "timeout", execution
+        assert not daemon.owned(sandbox_id)
+        return {"sandbox_state": recovered["state"], "kill_reason": recovered["kill_reason"],
+                "execution_reason": execution["termination_reason"], "container_removed": True}
+
+    expected_state = "paused" if mode == "expired-pause" else "running"
+    assert recovered["state"] == expected_state and execution["state"] == "running", (recovered, execution)
+    assert daemon.owned(sandbox_id) == [container]
+    if expected_state == "paused":
+        request(daemon, "POST", base + "/resume")
+    daemon.docker("exec", container, "touch", "/tmp/recovery-finish")
+    done = snapshot(daemon, path, lambda value: value["state"] == "completed")
+    assert (done["stdout"], done["exit_code"], done["termination_reason"]) == (
+        "recovery-started\nrecovery-finished\n", 0, "exited"), done
+    request(daemon, "DELETE", base)
+    return {"sandbox_state_after_recovery": recovered["state"], "execution_id": done["id"],
+            "execution_reason": done["termination_reason"], "container_preserved": True}
+
+
+def orphaned_execution_record(daemon, image, state):
+    base, container = sandbox(daemon, image)
+    path = start(daemon, base, {"command": ["sh", "-c", "printf 'finished\\n'"]})
+    done = snapshot(daemon, path, lambda value: value["state"] == "completed")
+    sandbox_id, execution_id = done["sandbox_id"], done["id"]
+    daemon.stop(crash=True)
+    manifest_path = state / (sandbox_id + ".json")
+    manifest = json.loads(manifest_path.read_bytes())
+    assert execution_id in manifest["executions"]
+    manifest["executions"] = []
+    manifest_path.write_text(json.dumps(manifest))
+    daemon.start()
+    request(daemon, "GET", path, expected=404)
+    assert request(daemon, "GET", base)["state"] == "running"
+    assert daemon.owned(sandbox_id) == [container]
+    assert not (state / (sandbox_id + "-" + execution_id + ".json")).exists()
+    assert not (state / (sandbox_id + "-" + execution_id + ".events")).exists()
+    request(daemon, "DELETE", base)
+    return {"execution_id": execution_id, "unreferenced_record_pruned": True,
+            "sandbox_preserved": True}
+
+
+def paused_terminal_recovery(daemon, image):
+    base, container = sandbox(daemon, image)
+    terminal_id = request(daemon, "POST", base + "/terminals", {"command": [
+        "sh", "-ec", "stty -echo; printf TERMINAL_READY; IFS= read -r line; printf 'TERMINAL_ACK:%s\\n' \"$line\"; exec sleep 120",
+    ]})["terminal_id"]
+    terminal = base + "/terminals/" + terminal_id
+    before = events(daemon, terminal, until=lambda rows: any(
+        b"TERMINAL_READY" in base64.b64decode(row["data"]["data"]) for row in rows))
+    ready = b"".join(base64.b64decode(row["data"]["data"]) for row in before)
+    assert b"TERMINAL_READY" in ready, ready
+    cursor = before[-1]["id"]
+
+    assert request(daemon, "POST", base + "/pause")["state"] == "paused"
+    daemon.stop(crash=True)
+    daemon.start()
+    recovered = request(daemon, "GET", base)
+    assert recovered["state"] == "paused", recovered
+    assert daemon.owned(recovered["id"]) == [container]
+    assert request(daemon, "POST", base + "/resume")["state"] == "running"
+
+    conn = HTTPConnection("127.0.0.1", daemon.port, timeout=10)
+    try:
+        conn.request("POST", terminal + "/input", b"restored\n", {
+            "Authorization": "Bearer " + daemon.api_key, "Content-Type": "application/octet-stream"})
+        response = conn.getresponse()
+        body = response.read()
+        assert response.status == 204, (response.status, body)
+    finally:
+        conn.close()
+    after = events(daemon, terminal, after=cursor, until=lambda rows: any(
+        b"TERMINAL_ACK:restored" in base64.b64decode(row["data"]["data"]) for row in rows))
+    output_bytes = b"".join(base64.b64decode(row["data"]["data"]) for row in after)
+    assert b"TERMINAL_ACK:restored\r\n" in output_bytes, output_bytes
+    request(daemon, "DELETE", terminal)
+    request(daemon, "DELETE", base)
+    return {"terminal_id": terminal_id, "paused_state_recovered": True,
+            "container_preserved": True, "terminal_input_after_resume": "restored",
+            "terminal_output_after_resume": True}
 
 
 def native_session(daemon, image, *, recoverable, deadline=0):
@@ -497,6 +615,13 @@ def main():
             caps = request(daemon, "GET", "/v1/capabilities")["capabilities"]
             assert {"execution.durable-output.v1", "execution.guest-recovery.v1"} <= set(caps)
             evidence["capabilities"] = caps
+            evidence["missing_pause_deadline"] = lifetime_recovery(daemon, image, root / "state", "missing-deadline")
+            evidence["expired_pause_with_running_execution"] = lifetime_recovery(
+                daemon, image, root / "state", "expired-pause")
+            evidence["expired_kill_with_running_execution"] = lifetime_recovery(
+                daemon, image, root / "state", "expired-kill")
+            evidence["orphaned_execution_record"] = orphaned_execution_record(daemon, image, root / "state")
+            evidence["paused_terminal_recovery"] = paused_terminal_recovery(daemon, image)
             evidence["recoverable_session"] = native_session(daemon, image, recoverable=True)
             evidence["session_deadline"] = native_session(daemon, image, recoverable=True, deadline=6)
             evidence["rediscovered_pid"] = rediscovered_pid(daemon, image, root / "state")

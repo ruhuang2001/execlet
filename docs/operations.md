@@ -241,13 +241,16 @@ execution ID, idempotency key, original deadline and retained output. The
 guest holds the exit status until the daemon durably records it. Recovery
 does not issue another start. A transient Docker transport failure can
 prevent startup until connectivity returns. An unverified job, an expired
-kill-policy sandbox, a filtered network, a paused busy container or an active
-interactive terminal causes conservative retirement of the affected sandbox.
+kill-policy sandbox, a filtered network, a paused container with an active
+execution or an active terminal in a running container causes conservative
+retirement of the affected sandbox. A paused container retains its frozen
+terminal sessions and resumes them after recovery.
 Recovery verifies deployment limits before pausing an eligible idle sandbox
 whose pause deadline passed during downtime. If the container disappears
 before the pause, recovery retires that sandbox and continues. If Docker
-cannot confirm the pause, recovery retries once. A second unconfirmed pause
-stops startup and leaves the container intact for the next recovery attempt.
+cannot confirm the pause, recovery retries once. If the retry also fails,
+startup continues with that sandbox running and the reaper retries its expired
+pause deadline.
 For older records, recovery caps oversized lifetime and idle intervals at
 9,223,372,036 seconds and honors any stored absolute deadline. New requests
 above that limit return `400 invalid_request`.

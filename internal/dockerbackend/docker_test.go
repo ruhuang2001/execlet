@@ -571,6 +571,82 @@ exec /bin/sh -c "$wrapper" /tmp/shadow-pid "" "$count" 0 "$@"`
 	}
 }
 
+func TestRealLowMemoryGuestFallbackAndPausedExec(t *testing.T) {
+	h := newRealHarness(t)
+	ctx := t.Context()
+	if err := h.be.SetGuestAgent("auto", true); err != nil {
+		t.Fatal(err)
+	}
+	sb := h.create()
+	container := h.containerID(sb.ID)
+	if err := h.be.RestoreGuest(ctx, container, false, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	proc, err := h.be.Exec(ctx, container, daemon.ExecSpec{Command: []string{"sh", "-c", "printf fallback"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendProc, ok := proc.(*process)
+	if !ok || backendProc.guest != nil {
+		t.Fatalf("64 MiB command returned native guest process %T, want Docker exec", proc)
+	}
+	stdout, err := io.ReadAll(proc.Stdout())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, err := proc.Wait(); err != nil || code != 0 || string(stdout) != "fallback" {
+		t.Fatalf("low-memory Docker exec = (%d, %q, %v)", code, stdout, err)
+	}
+
+	if err := h.be.Pause(ctx, container); err != nil {
+		t.Fatal(err)
+	}
+	if session, ok := h.be.guests.LoadAndDelete(container); ok {
+		session.(*guestSession).close()
+	}
+	if err := h.be.RestoreGuest(ctx, container, false, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.be.Exec(ctx, container, daemon.ExecSpec{Command: []string{"true"}}); daemon.CodeOf(err) != daemon.CodeInvalidState {
+		t.Fatalf("exec on a paused container = %v, want invalid_state", err)
+	}
+}
+
+func TestRealPausedBindMountPolicyVerification(t *testing.T) {
+	h := newRealHarness(t)
+	ctx := t.Context()
+	if err := h.be.SetGuestAgent("auto", true); err != nil {
+		t.Fatal(err)
+	}
+	sandboxID := "sbx_" + rand.Text()
+	source := filepath.Join(t.TempDir(), "volume")
+	if err := os.Mkdir(source, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	spec := daemon.ContainerSpec{
+		Image: "alpine:3.20", MemoryMB: 64, PidsLimit: 64, NanoCPUs: 500_000_000,
+		Network: daemon.NetworkNone, Name: "execlet-" + sandboxID,
+		Labels: map[string]string{
+			daemon.OwnerLabelKey: h.owner, daemon.SandboxIDLabelKey: sandboxID,
+		},
+		Mounts: []daemon.BindMount{{Source: source, Target: "/mnt/work", SizeBytes: 1 << 20}},
+	}
+	container, err := h.be.Create(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.be.Pause(ctx, container); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.be.VerifyLimits(ctx, container, spec); err != nil {
+		t.Fatalf("verify paused bind mount without guest exec: %v", err)
+	}
+	state, err := h.be.Liveness(ctx, container)
+	if err != nil || state != daemon.LivenessPaused {
+		t.Fatalf("container after verification: liveness=%v, err=%v", state, err)
+	}
+}
+
 func (h *realHarness) containerID(sandboxID string) string {
 	h.t.Helper()
 	list, err := h.api.ContainerList(context.Background(), true, map[string][]string{

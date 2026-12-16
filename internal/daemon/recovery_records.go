@@ -189,6 +189,20 @@ func (j *Journal) loadRecords(entries []os.DirEntry) (*recoveryRecords, error) {
 			}
 			delete(ids, id)
 		}
+		items := executions[v.ID]
+		kept := make([]storedExecution, 0, len(value.Executions))
+		for _, item := range items {
+			id := item.Execution.ID
+			if ids[id] {
+				j.removeExecution(v.ID, id)
+				continue
+			}
+			kept = append(kept, item)
+		}
+		executions[v.ID] = kept
+	}
+	if err := j.health(); err != nil {
+		return nil, err
 	}
 	for id := range executions {
 		if !seen[id] {

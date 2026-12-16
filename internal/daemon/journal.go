@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -61,9 +62,27 @@ func OpenJournal(dir, owner string) (*Journal, error) {
 		entries, readErr := os.ReadDir(dir)
 		err = readErr
 		for _, entry := range entries {
-			if entry.Name() != "lock" {
-				err = errors.New("metadata missing from nonempty state directory")
+			if entry.Name() == "lock" {
+				continue
 			}
+			if strings.HasPrefix(entry.Name(), ".write-") {
+				path := filepath.Join(dir, entry.Name())
+				info, statErr := os.Lstat(path)
+				if statErr != nil {
+					err = statErr
+					break
+				}
+				if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+					err = errors.New("stale state temp must be a private regular file")
+					break
+				}
+				if err = os.Remove(path); err != nil {
+					break
+				}
+				continue
+			}
+			err = errors.New("metadata missing from nonempty state directory")
+			break
 		}
 		if err == nil {
 			err = j.write("metadata.json", header)

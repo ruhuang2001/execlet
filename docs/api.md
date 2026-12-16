@@ -371,8 +371,9 @@ the update can change the configured interval for the next resume.
 
 No body. `200` Sandbox. Idempotent per the transition table.
 If the runtime reports a pause error after applying the pause, the daemon checks
-container liveness and persists the confirmed paused state before returning the
-backend error. Query the sandbox state after an ambiguous `502` response.
+container liveness. When it confirms the pause, it persists the paused state and
+returns `200` with the sandbox. Otherwise, it returns the backend error; query
+the sandbox state after an ambiguous `502` response.
 
 ### `DELETE /v1/sandboxes/{sandbox_id}`
 
@@ -710,4 +711,4 @@ Read SSE output from a persistent terminal. Supply a byte offset in `Last-Event-
 
 ### `DELETE /v1/sandboxes/{sandbox_id}/terminals/{terminal_id}`
 
-Close the terminal, release the session and its processes. Success returns 204. On daemon restart, a sandbox with a running terminal or unconfirmed terminal status is retired. An exited shell permits recovery of an otherwise idle sandbox.
+Close the terminal, release the session and its processes. Success returns 204. On daemon restart, a running sandbox with an active terminal or unconfirmed terminal status is retired. A paused sandbox retains its frozen terminal sessions; resume it before sending input or reading events. An exited shell permits recovery of an otherwise idle sandbox.

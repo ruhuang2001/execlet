@@ -29,6 +29,20 @@ func TestBackendFailures(t *testing.T) {
 		}
 	})
 
+	t.Run("confirmed late pause succeeds", func(t *testing.T) {
+		clock := newFakeClock()
+		be := &flaky{Backend: membackend.New(), pauseThenErr: errBoom}
+		s := daemon.New(be, daemon.WithClock(clock))
+		sb, err := s.Create(ctx, daemon.CreateRequest{})
+		wantNoError(t, err)
+
+		got, err := s.Pause(ctx, sb.ID)
+		wantNoError(t, err)
+		if got.State != daemon.StatePaused || got.ExpiresAt == nil || sb.ExpiresAt == nil || !got.ExpiresAt.Equal(*sb.ExpiresAt) {
+			t.Fatalf("Pause = %+v, want paused with its original deadline %v", got, sb.ExpiresAt)
+		}
+	})
+
 	t.Run("pause on a vanished container evicts", func(t *testing.T) {
 		clock := newFakeClock()
 		be := &flaky{Backend: membackend.New(), pauseErr: daemon.ErrNotFound}

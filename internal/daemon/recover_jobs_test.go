@@ -32,6 +32,8 @@ type recoveryGuest struct {
 	starts    int
 	container string
 	forgetErr error
+	pauseErr  error
+	paused    bool
 }
 
 func (b *recoveryGuest) Create(context.Context, ContainerSpec) (string, error) {
@@ -45,7 +47,21 @@ func (b *recoveryGuest) Owned(context.Context, string) ([]string, error) {
 	return []string{b.container}, nil
 }
 func (b *recoveryGuest) Remove(context.Context, string) error { b.container = ""; return nil }
-func (*recoveryGuest) Liveness(context.Context, string) (Liveness, error) {
+func (b *recoveryGuest) Pause(context.Context, string) error {
+	if b.pauseErr != nil {
+		return b.pauseErr
+	}
+	b.paused = true
+	return nil
+}
+func (b *recoveryGuest) Unpause(context.Context, string) error {
+	b.paused = false
+	return nil
+}
+func (b *recoveryGuest) Liveness(context.Context, string) (Liveness, error) {
+	if b.paused {
+		return LivenessPaused, nil
+	}
 	return LivenessRunning, nil
 }
 func (*recoveryGuest) AgentInfo(string) (string, bool)                     { return "guest", true }
@@ -159,6 +175,135 @@ func startRecoveryJob(t *testing.T, s *Sandboxes, sandboxID, key string) *execut
 		t.Fatal(err)
 	}
 	return job
+}
+
+func TestRecoveryRetriesExpiredPauseAfterTransientFailure(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	b := &recoveryGuest{jobs: make(map[string]*recoveryJob)}
+	s := openRecoveryStore(t, dir, b)
+	sb, err := s.Create(t.Context(), CreateRequest{TimeoutSeconds: new(60), TimeoutAction: new(ActionPause)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id, token = "exe_0000000000000001", "expired-pause-recovery-token"
+	started := s.now()
+	job := &recoveryJob{output: "active", done: make(chan struct{}), code: 17}
+	b.jobs[token] = job
+	sandbox := s.byID[sb.ID]
+	ex := &execution{
+		id: id, sandboxID: sandbox.id, command: []string{"active"}, startedAt: started,
+		state: ExecRunning, log: newEventLog(), done: make(chan struct{}), recoveryToken: token,
+	}
+	s.bindExecutionJournal(sandbox, ex)
+	if err := s.saveExecution(ex, Execution{
+		ID: id, SandboxID: sandbox.id, Command: ex.command, State: ExecRunning, StartedAt: started,
+	}, nil, token); err != nil {
+		t.Fatal(err)
+	}
+	sandbox.executions = append(sandbox.executions, ex)
+	sandbox.running[id] = ex
+	manifest := sandbox.manifestLocked("")
+	manifest.Sandbox.ExpiresAt = new(s.now().Add(-time.Second))
+	if err := s.journal.write(sb.ID+".json", manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.pauseErr = errors.New("pause failed")
+	var restarted *Sandboxes
+	defer func() {
+		close(job.done)
+		if restarted != nil {
+			if _, recovered, err := restarted.execution(sb.ID, id); err == nil {
+				select {
+				case <-recovered.done:
+				case <-time.After(5 * time.Second):
+					t.Error("recovered execution goroutine did not exit")
+				}
+			}
+		}
+	}()
+	restarted = openRecoveryStore(t, dir, b)
+	got, err := restarted.Get(sb.ID)
+	if err != nil || got.State != StateRunning || got.KillReason != nil || b.container == "" {
+		t.Fatalf("expired sandbox after failed pause: sandbox=%+v, container=%q, err=%v", got, b.container, err)
+	}
+	result, err := restarted.GetExecution(sb.ID, id)
+	if err != nil || result.State != ExecRunning {
+		t.Fatalf("execution after failed pause: %+v, %v", result, err)
+	}
+	b.pauseErr = nil
+	restarted.Reap(t.Context())
+	got, err = restarted.Get(sb.ID)
+	if err != nil || got.State != StatePaused || b.container == "" || !b.paused {
+		t.Fatalf("expired sandbox after retry: sandbox=%+v, paused=%v, container=%q, err=%v", got, b.paused, b.container, err)
+	}
+	result, err = restarted.GetExecution(sb.ID, id)
+	if err != nil || result.State != ExecRunning {
+		t.Fatalf("execution after pause retry: %+v, %v", result, err)
+	}
+}
+
+func TestRecoveryPrunesUnreferencedRunningExecution(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		dropAfterReference bool
+	}{
+		{name: "intent persisted before manifest"},
+		{name: "known rejection after manifest update", dropAfterReference: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			b := &recoveryGuest{jobs: make(map[string]*recoveryJob)}
+			s := openRecoveryStore(t, dir, b)
+			created, err := s.Create(t.Context(), CreateRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const id, token = "exe_0000000000000001", "recovery-intent-token-long"
+			started := s.now()
+			sb := s.byID[created.ID]
+			ex := &execution{
+				id: id, sandboxID: sb.id, command: []string{"run"}, startedAt: started,
+				state: ExecRunning, log: newEventLog(), done: make(chan struct{}), recoveryToken: token,
+			}
+			s.bindExecutionJournal(sb, ex)
+			if err := s.saveExecution(ex, Execution{
+				ID: id, SandboxID: sb.id, Command: ex.command, State: ExecRunning, StartedAt: started,
+			}, nil, token); err != nil {
+				t.Fatal(err)
+			}
+			if tc.dropAfterReference {
+				manifest := sb.manifestLocked("")
+				manifest.Executions = []string{id}
+				if err := s.journal.write(sb.id+".json", manifest); err != nil {
+					t.Fatal(err)
+				}
+				manifest.Executions = []string{}
+				if err := s.journal.write(sb.id+".json", manifest); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.journal.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			restarted := openRecoveryStore(t, dir, b)
+			got, err := restarted.Get(sb.id)
+			if err != nil || got.State != StateRunning {
+				t.Fatalf("sandbox after recovery: state=%s, err=%v", got.State, err)
+			}
+			if _, err := restarted.GetExecution(sb.id, id); CodeOf(err) != CodeNotFound {
+				t.Fatalf("unreferenced execution lookup error = %v, want not_found", err)
+			}
+			for _, suffix := range []string{".json", ".events"} {
+				if _, err := os.Stat(filepath.Join(dir, sb.id+"-"+id+suffix)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("unreferenced execution file %s remains: %v", suffix, err)
+				}
+			}
+		})
+	}
 }
 
 func TestRecoveryRetainsGuestResultsUnderOutputPressure(t *testing.T) {

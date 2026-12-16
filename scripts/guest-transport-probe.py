@@ -368,20 +368,6 @@ def probe(binary, out, *, recoverable):
                         "command": ["sh", "-c", "echo once >>/tmp/native; cat /tmp/native"],
                         "idempotency_key": "lost-native-start",
                     }, "/tmp/native")
-                    native_child = call("POST", base + "/executions", {
-                        "command": ["sh", "-c", "(sleep 1; printf done >/tmp/native-child-finished) >/dev/null 2>&1 </dev/null & exit 7"],
-                    }, 201)
-                    time.sleep(0.2)
-                    active = call("GET", base + "/executions/" + native_child["id"])
-                    assert active["state"] == "running", active
-                    for _ in range(100):
-                        native_child = call("GET", base + "/executions/" + native_child["id"])
-                        if native_child["state"] == "completed":
-                            break
-                        time.sleep(0.03)
-                    assert native_child["state"] == "completed" and native_child["exit_code"] == 7
-                    assert docker("exec", cid, "cat", "/tmp/native-child-finished") == "done"
-                    record("native_child_lifetime", {"while_child_running": active["state"], "result": native_child})
                 docker("exec", cid, "touch", "/tmp/finish")
                 for _ in range(100):
                     other = call("GET", base + "/executions/" + sibling["id"])

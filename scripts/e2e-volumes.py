@@ -120,6 +120,12 @@ class Suite:
         finally:
             conn.close()
 
+    def owned(self, sandbox_id=None):
+        filters = ["--filter", "label=execlet.owner=" + self.owner]
+        if sandbox_id is not None:
+            filters += ["--filter", "label=execlet.id=" + sandbox_id]
+        return shell("docker", "ps", "-aq", "--no-trunc", *filters).split()
+
     def new_volume(self):
         v = self.request("POST", "/v1/volumes", 201, {"size_bytes": SIZE})
         assert v["size_bytes"] == SIZE and v["created_at"], v
@@ -191,16 +197,15 @@ class Suite:
 
         assert self.request("POST", one + "/pause", 200)["state"] == "paused"
         sandbox_id = one.rsplit("/", 1)[1]
-        name = "execlet-" + sandbox_id
-        container, = daemon.owned(sandbox_id)
-        assert shell("docker", "inspect", "--format", "{{.State.Paused}}", name) == "true"
+        container, = self.owned(sandbox_id)
+        assert shell("docker", "inspect", "--format", "{{.State.Paused}}", container) == "true"
         check["paused_delete"] = self.request("DELETE", va, 409, code="volume_in_use")
         self.stop(crash=True)
         self.start()
         recovered = self.request("GET", one, 200)
         assert recovered["state"] == "paused", recovered
-        assert daemon.owned(sandbox_id) == [container]
-        assert shell("docker", "inspect", "--format", "{{.State.Paused}}", name) == "true"
+        assert self.owned(sandbox_id) == [container]
+        assert shell("docker", "inspect", "--format", "{{.State.Paused}}", container) == "true"
         assert self.request("POST", one + "/resume", 200)["state"] == "running"
         assert self.file(one, "same") == a_data
         check["paused_volume_recovery"] = {
@@ -210,7 +215,7 @@ class Suite:
         }
         self.stop(crash=True)
         self.start()
-        assert shell("docker", "inspect", "--format", "{{.HostConfig.Runtime}}", name) == self.runtime
+        assert shell("docker", "inspect", "--format", "{{.HostConfig.Runtime}}", container) == self.runtime
         assert self.request("GET", one, 200)["state"] == "running"
         check["restart_delete"] = self.request("DELETE", va, 409, code="volume_in_use")
         assert self.file(one, "same") == a_data

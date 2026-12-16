@@ -711,4 +711,4 @@ Read SSE output from a persistent terminal. Supply a byte offset in `Last-Event-
 
 ### `DELETE /v1/sandboxes/{sandbox_id}/terminals/{terminal_id}`
 
-Close the terminal, release the session and its processes. Success returns 204. On daemon restart, a running sandbox with an active terminal or unconfirmed terminal status is retired. A paused sandbox retains its frozen terminal sessions; resume it before sending input or reading events. An exited shell permits recovery of an otherwise idle sandbox.
+Close the terminal, release the session and its processes. Success returns 204. On daemon restart, a running sandbox with an active terminal or unconfirmed terminal status is retired. A paused sandbox retains its frozen terminal sessions; resume it before sending input, resizing, closing, or reading events. An exited shell permits recovery of an otherwise idle sandbox.

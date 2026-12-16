@@ -83,10 +83,7 @@ func (t *jobTail) append(stderr bool, p []byte) {
 	} else {
 		t.endOut += int64(len(p))
 	}
-	if dropped {
-		return
-	}
-	for len(p) > 0 {
+	for !dropped && len(p) > 0 {
 		part := p[:min(len(p), 32<<10)]
 		if t.keepPrefix {
 			if t.size >= 1<<20 {

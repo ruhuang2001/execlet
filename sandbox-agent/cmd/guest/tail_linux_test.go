@@ -21,4 +21,24 @@ func TestFragmentedPrefixReads(t *testing.T) {
 	if !bytes.Equal(got.Stdout, want[5:]) || got.Next != int64(len(want)) {
 		t.Fatalf("read %d bytes after cursor 5, next %d", len(got.Stdout), got.Next)
 	}
+
+	stderr := tailWriter{tail: buf, stderr: true}
+	_, _ = stderr.Write(bytes.Repeat([]byte("x"), 1<<20))
+	buf.changed = make(chan struct{}, 1)
+	_, _ = w.Write([]byte("lost"))
+	select {
+	case <-buf.changed:
+	default:
+		t.Fatal("dropped output did not wake the reader")
+	}
+	last := int64(1<<20 - len(want))
+	var page, end protocol.Result
+	buf.read(protocol.Request{Offset: got.Next, ErrOffset: last - 3}, &page)
+	if string(page.Stderr) != "xxx" || page.ErrNext != last || len(page.Stdout) != 0 {
+		t.Fatal("the retained prefix changed after overflow")
+	}
+	buf.read(protocol.Request{Offset: page.Next, ErrOffset: page.ErrNext}, &end)
+	if end.Next != got.Next+4 || end.ErrNext != 1<<20 || len(end.Stdout)+len(end.Stderr) != 0 {
+		t.Fatalf("wrong truncation cursors: stdout %d, stderr %d", end.Next, end.ErrNext)
+	}
 }

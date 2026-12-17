@@ -197,7 +197,8 @@ func respond(out toolOutput, err error) (*mcp.CallToolResult, any, error) {
 		}
 		result.IsError = true
 		fields["code"], fields["message"] = code, message
-		out = toolOutput{code + ": " + message, fields}
+		result.StructuredContent = fields
+		out = toolOutput{summary: code + ": " + message}
 	}
 	result.Content = []mcp.Content{&mcp.TextContent{Text: out.summary}}
 	return result, out.value, nil

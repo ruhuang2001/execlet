@@ -63,10 +63,10 @@ func TestMCPObservationFailureReturnsLookupIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	tools := sandboxTools{client: client, cache: t.TempDir()}
-	res, value, err := respond(tools.runTool(t.Context(), runInput{SandboxID: sb.ID, Command: []string{"once"}}))
-	fields, ok := value.(map[string]string)
+	res, _, err := respond(tools.runTool(t.Context(), runInput{SandboxID: sb.ID, Command: []string{"once"}}))
+	fields, ok := res.StructuredContent.(map[string]string)
 	if err != nil || !res.IsError || !ok || fields["execution_id"] == "" || fields["code"] != "observation_failed" {
-		t.Fatalf("MCP observation failure: result=%+v fields=%v err=%v", res, value, err)
+		t.Fatalf("MCP observation failure: result=%+v err=%v", res, err)
 	}
 	text := res.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(text, fields["execution_id"]) || !strings.Contains(text, "unconfirmed") || !strings.Contains(text, "get_execution") {

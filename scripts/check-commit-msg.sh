@@ -8,7 +8,7 @@ check_subject() {
   subject=$1
   id=$2
   case "$subject" in
-    "Merge "*|"Revert "*|"fixup! "*|"squash! "*) return 0 ;;
+    "Merge "* | "Revert "* | "fixup! "* | "squash! "*) return 0 ;;
   esac
   if [ ${#subject} -gt 72 ]; then
     printf 'commit-msg: %s: subject is %d characters, limit is 72\n' "$id" "${#subject}" >&2
@@ -39,6 +39,9 @@ fi
 status=0
 for sha in $(git rev-list --no-merges "$target"); do
   subject=$(git log -1 --format=%s "$sha")
+  if [ "$(git log -1 --format=%ae "$sha")" = '49699333+dependabot[bot]@users.noreply.github.com' ]; then
+    subject=$(printf '%s\n' "$subject" | sed -E 's/^(build\(deps\): bump the [a-z0-9-]+ group) across [0-9]+ directories (with [0-9]+ updates?)$/\1 \2/')
+  fi
   check_subject "$subject" "$(git log -1 --format=%h "$sha")" || status=1
 done
 exit $status

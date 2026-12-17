@@ -8,7 +8,7 @@ from collections import Counter
 from functools import cache
 from pathlib import Path
 
-from tree_sitter_language_pack import get_parser
+from tree_sitter_language_pack import Pack
 
 
 LANGUAGES = {
@@ -129,7 +129,8 @@ def unlabelled_example(source):
     return None
 
 
-parser_for = cache(get_parser)
+pack = Pack.new()
+parser_for = cache(pack.parser)
 
 
 def scan(path, data):
@@ -295,10 +296,14 @@ def revision_paths(revision):
 
 def main():
     cli = argparse.ArgumentParser(description="Reject new prose comments relative to a Git revision.")
+    cli.add_argument("--prefetch", action="store_true", help="install the grammars used by the checker")
     cli.add_argument("--base", help="comparison revision (default: merge base with origin/main)")
     cli.add_argument("--inventory", action="store_true", help="emit all comments as JSON Lines")
     cli.add_argument("--revision", help="read the inventory from this commit instead of the worktree")
     args = cli.parse_args()
+    if args.prefetch:
+        pack.prefetch(sorted(set(LANGUAGES.values()) | set(SHELLS.values())))
+        return 0
     if args.revision and not args.inventory:
         cli.error("--revision requires --inventory")
     os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel")).strip())

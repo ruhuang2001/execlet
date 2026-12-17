@@ -44,8 +44,9 @@ vet:
 lint: comment-lint
 	$(GOLANGCI_LINT) run ./...
 
-$(COMMENT_DEPS): scripts/comment-lint/requirements.txt scripts/python-tools.sh
+$(COMMENT_DEPS): scripts/comment-lint/requirements.txt scripts/python-tools.sh scripts/comment-lint/check.py
 	PYTHON="$(PYTHON)" bash scripts/python-tools.sh requirements .venv/comment-lint $<
+	$(COMMENT_PYTHON) scripts/comment-lint/check.py --prefetch
 	@touch $@
 
 comment-lint-env: $(COMMENT_DEPS)

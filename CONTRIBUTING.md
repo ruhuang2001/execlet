@@ -8,7 +8,9 @@
   3.10 and 3.15; select a suitable local interpreter with `PYTHON`. Scripts
   that call `python3` directly also require that executable on `PATH`.
 - Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for Python builds, installs, and virtual environments. Without it the scripts use stdlib `venv` and pip; `make python-build` then also needs `build` installed in the selected interpreter.
-- `make lint` needs golangci-lint. The first run installs the comment parsers. Install GoReleaser for release verification.
+- `make lint` needs golangci-lint and Python 3.11+. Run `make comment-lint-env`
+  while online to cache the comment parsers from GitHub Releases before linting offline.
+- Install GoReleaser for release verification.
 
 Build the daemon and CLI with `make build`. See the [quick start](docs/quickstart.md)
 for Docker socket selection and running the service.

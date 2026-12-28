@@ -20,6 +20,12 @@ updates:
     directories: ["/sandbox-ts", "/scripts/e2b-compatibility", "/examples/playwright"]
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: e2b
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       typescript-sdk:
         patterns:
@@ -28,6 +34,8 @@ updates:
     directories: ["/sandbox-python", "/scripts/quality-tools", "/scripts/comment-lint", "/scripts/e2b-compatibility"]
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: e2b
     groups:
       python-sdk:
         patterns:
